@@ -1016,3 +1016,144 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
         assert!(p3_fps[2] + p3_fps[3] >= 40, "E2E-5 failed to recover after 3.2s PC blackout: {p3_fps:?}");
     });
 }
+
+// ---------------------------------------------------------------------------
+// E2E-6: Quiet Idle (10 s) -> 10 Mbps High-Motion Ramp-Up & Bitrate Utilization
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "hell-tier E2E-6: quiet idle BBR app_limited retention + 10 Mbps utilization ramp-up"]
+fn e2e6_quiet_idle_rampup_and_utilization() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let profile = ChannelProfile::new(20); // 40 ms RTT (cellular relay baseline)
+        profile.fwd.set_fifo(10_000_000, 200);
+
+        let rig = FullStackRig::start(profile.clone(), 2026, 60, 15_000_000.0).await;
+        let stall = Arc::new(AtomicU64::new(0));
+        let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
+
+        let mut idx = 0u32;
+        // Phase 1: 3 s active 60 fps warmup to establish ~10 Mbps BBR estimate.
+        for _ in 0..180 {
+            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+            idx += 1;
+            sleep(Duration::from_millis(16)).await;
+        }
+        let pre_idle_bps = rig.video_tx.bitrate();
+
+        // Phase 2: 10 s quiet desktop (1 fps static keepalive) — BBRv3 must stay app_limited and not decay to 0.2 Mbps.
+        for _ in 0..10 {
+            sleep(Duration::from_secs(1)).await;
+            rig.encode_and_submit(idx, false, idx * 16_667);
+            idx += 1;
+        }
+        let post_idle_bps = rig.video_tx.bitrate();
+
+        // Phase 3: 8 s high-motion 60 fps burst — must reach healthy utilization (>= 6 Mbps on 10 Mbps link) with 0 zero-fps seconds.
+        rig.want_key.store(true, Ordering::Release);
+        let burst_start = Instant::now();
+        for b in 0..480u32 {
+            rig.encode_and_submit(idx, b % 4 == 0, idx * 16_667);
+            idx += 1;
+            sleep(Duration::from_millis(16)).await;
+        }
+        let end_bps = rig.video_tx.bitrate();
+        sleep(Duration::from_millis(300)).await;
+
+        rig.shutdown().await;
+        let decoded = dec.await.unwrap();
+        let mut burst_fps = [0u32; 8];
+        for (at, _) in &decoded {
+            if *at >= burst_start {
+                let s = at.duration_since(burst_start).as_secs() as usize;
+                if s < 8 {
+                    burst_fps[s] += 1;
+                }
+            }
+        }
+        let zero_secs = burst_fps.iter().filter(|&&f| f == 0).count();
+        eprintln!(
+            "[E2E-6] pre_idle={:.2}Mbps post_idle={:.2}Mbps end={:.2}Mbps burst_fps={burst_fps:?} (0fps={zero_secs}) | fwd={}",
+            pre_idle_bps / 1e6,
+            post_idle_bps / 1e6,
+            end_bps / 1e6,
+            profile.fwd.telemetry.summary()
+        );
+        assert!(
+            post_idle_bps >= 3_500_000.0,
+            "E2E-6 BBR collapsed during 10s quiet idle: pre={:.2}Mbps post={:.2}Mbps",
+            pre_idle_bps / 1e6,
+            post_idle_bps / 1e6
+        );
+        assert!(
+            end_bps >= 6_000_000.0,
+            "E2E-6 high-motion utilization too low on 10 Mbps link: end={:.2}Mbps",
+            end_bps / 1e6
+        );
+        assert_eq!(zero_secs, 0, "E2E-6 had 0-fps second during ramp-up: {burst_fps:?}");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// E2E-7: 2 Mbps Unbuffered Policer Safety Gate (Control-Plane + 0-fps)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "hell-tier E2E-7: 2 Mbps unbuffered policer safety gate"]
+fn e2e7_2mbps_unbuffered_policer_safety() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let profile = ChannelProfile::new(20); // 40 ms RTT
+        profile.fwd.set_policer(2_000_000, 12 * 1024);
+        profile.fwd.set_fifo(2_000_000, 120);
+
+        let rig = FullStackRig::start(profile.clone(), 2026, 60, 15_000_000.0).await;
+        let stall = Arc::new(AtomicU64::new(0));
+        let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
+
+        let t0 = Instant::now();
+        let mut steady_start = 0usize;
+        for idx in 0..480u32 {
+            if idx == 120 {
+                steady_start = rig.pong_rtts_ms.lock().unwrap().len();
+            }
+            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+            sleep(Duration::from_millis(16)).await;
+        }
+        let end_bps = rig.video_tx.bitrate();
+        sleep(Duration::from_millis(250)).await;
+
+        let all_rtts = rig.pong_rtts_ms.lock().unwrap().clone();
+        let mut cold_rtts = all_rtts[..steady_start.min(all_rtts.len())].to_vec();
+        let mut steady_rtts = all_rtts[steady_start.min(all_rtts.len())..].to_vec();
+        cold_rtts.sort_by(|a, b| a.total_cmp(b));
+        steady_rtts.sort_by(|a, b| a.total_cmp(b));
+        let p95_cold = pct(&cold_rtts, 95);
+        let p50_ctrl = pct(&steady_rtts, 50);
+        let p95_ctrl = pct(&steady_rtts, 95);
+        rig.shutdown().await;
+        let decoded = dec.await.unwrap();
+
+        let mut per_sec = [0u32; 8];
+        for (at, _) in &decoded {
+            let s = at.duration_since(t0).as_secs() as usize;
+            if s < 8 {
+                per_sec[s] += 1;
+            }
+        }
+        let steady_zero_secs = per_sec[2..8].iter().filter(|&&f| f == 0).count();
+        eprintln!(
+            "[E2E-7] end={:.2}Mbps per_sec={per_sec:?} steady_0fps={steady_zero_secs} steady_p50={p50_ctrl:.1}ms steady_p95={p95_ctrl:.1}ms (n={}) cold_p95={p95_cold:.1}ms (n={}) | fwd={}",
+            end_bps / 1e6,
+            steady_rtts.len(),
+            cold_rtts.len(),
+            profile.fwd.telemetry.summary()
+        );
+        assert!(steady_rtts.len() >= 5, "E2E-7 too few steady control Pongs: {}", steady_rtts.len());
+        assert!(p50_ctrl <= 120.0, "E2E-7 steady control-plane Pong p50 too high under 2 Mbps policer: {p50_ctrl:.1}ms");
+        assert!(p95_ctrl <= 350.0, "E2E-7 steady control-plane Pong p95 too high under 2 Mbps policer: {p95_ctrl:.1}ms");
+        assert_eq!(steady_zero_secs, 0, "E2E-7 had 0-fps second under 2 Mbps policer: {per_sec:?}");
+        assert!(decoded.len() >= 120, "E2E-7 too few frames decoded: {}", decoded.len());
+    });
+}

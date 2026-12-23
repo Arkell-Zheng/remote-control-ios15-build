@@ -223,7 +223,6 @@ struct State {
     last_tx_at: Option<Instant>,
     min_rtt_ms: f64,
     min_rtt_at: Instant,
-    overshoot: f64,
 }
 
 impl State {
@@ -232,16 +231,16 @@ impl State {
         if let PathSignal::Undersupplied { media_bps } = self.ledger.signal(now) {
             wire_bps = wire_bps.min(media_bps);
         }
-        // Reserve 20% wire headroom for QUIC/UDP/shard headers, audio, and encoder VBR overshoot,
-        // and back off encoder target proportionally when P-frames persistently overshoot budget.
-        let target = ((wire_bps.saturating_mul(4) / 5) as f64 / self.overshoot) as u64;
+        // Reserve 20% wire headroom for QUIC/UDP/shard headers, audio, and encoder VBR overshoot.
+        let target = wire_bps.saturating_mul(4) / 5;
         target.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
     }
 
     fn on_native_bw(&mut self, native_bps: u64, now: Instant) {
         let floor = MIN_ENCODER_BPS.min(self.max_bps);
         let wire_cap = self.max_bps.saturating_mul(5) / 4;
-        let undersupplied_bps = match self.ledger.signal(now) {
+        let sig = self.ledger.signal(now);
+        let undersupplied_bps = match sig {
             PathSignal::Undersupplied { media_bps } => Some(media_bps),
             _ => None,
         };
@@ -254,7 +253,15 @@ impl State {
             return;
         }
         self.last_bw_bps = target;
-        self.ledger.set_path(target, now);
+        // Allow 1.25x wire headroom in ByteLedger only under NoEvidence so BBRv3 ProbeBw::Up (1.25x)
+        // is not starved at low rates; stay at 1.0x under Repair / Undersupplied.
+        let ledger_bps = if matches!(sig, PathSignal::NoEvidence) {
+            target.saturating_mul(5) / 4
+        } else {
+            target
+        }
+        .clamp(floor, wire_cap);
+        self.ledger.set_path(ledger_bps, now);
     }
 
     fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
@@ -322,7 +329,6 @@ impl VideoTx {
                 last_tx_at: None,
                 min_rtt_ms: 0.0,
                 min_rtt_at: now,
-                overshoot: 1.0,
             })),
             encoder: Mutex::new(FrameEncoder::new()),
             sent: Mutex::new(Sent::default()),
@@ -651,10 +657,6 @@ impl VideoTx {
             s.sec.encode_us.push(encode_us as f64);
             let ratio = payload_len as f64 / budget.max(1) as f64;
             s.sec.size_ratio.push(ratio);
-            if !is_key {
-                let sample = ratio.clamp(0.5, 2.0);
-                s.overshoot = (s.overshoot * 0.9 + sample * 0.1).clamp(1.0, 2.0);
-            }
             if payload_len > 3 * budget {
                 s.sec.big.push((payload_len, budget, is_key));
             }
@@ -950,7 +952,6 @@ mod tests {
             last_tx_at: Some(t0),
             min_rtt_ms: 0.0,
             min_rtt_at: t0,
-            overshoot: 1.0,
         };
         // During startup grace, tiny initial handshake estimate must not crush rate.
         let t1 = t0 + Duration::from_millis(50);
@@ -1134,7 +1135,6 @@ mod tests {
             last_tx_at: Some(t0),
             min_rtt_ms: 0.0,
             min_rtt_at: t0,
-            overshoot: 1.0,
         };
         // Startup grace: tiny initial BBRv3 handshake cwnd estimate during first second must not crush first IDR bitrate.
         s.on_native_bw(300_000, t0 + Duration::from_millis(200));
@@ -1170,10 +1170,46 @@ mod tests {
             last_tx_at: Some(t0),
             min_rtt_ms: 0.0,
             min_rtt_at: t0,
-            overshoot: 1.0,
         };
         // 10 fps => interval = 100ms > PLAYOUT_BUDGET (80ms); must not panic on clamp(min > max).
         let w = s.grant_window(t0 + Duration::from_millis(100), Duration::from_millis(100), 1200);
         assert_eq!(w, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn no_evidence_gives_ledger_probe_headroom_and_effective_bps_is_80pct() {
+        let t0 = Instant::now();
+        let mut s = State {
+            ledger: ByteLedger::new(8_000_000, t0, PLAYOUT_BUDGET),
+            max_bps: 15_000_000,
+            last_bw_bps: 8_000_000,
+            pending_grant: None,
+            in_flight: HashMap::new(),
+            frame: 0,
+            sent_shard_bytes: 0,
+            offered_frames: 0,
+            sec: Second::default(),
+            recovery_epoch: 0,
+            recovery_acked_epoch: 0,
+            recovery_sent: None,
+            recovery_abort: None,
+            red_ctrl: crate::audio::red::RedLevelCtrl::new(),
+            started_at: t0,
+            last_tx_at: Some(t0),
+            min_rtt_ms: 0.0,
+            min_rtt_at: t0,
+        };
+        let t1 = t0 + STARTUP_GRACE + Duration::from_millis(100);
+        // Under NoEvidence at low rate (300 kbps), ByteLedger gets 1.25x (375 kbps) so BBRv3 ProbeBw::Up is not starved.
+        s.on_native_bw(300_000, t1);
+        assert_eq!(s.last_bw_bps, 300_000);
+        let grant_low = s.ledger.frame_grant(t1, Duration::from_secs(1), 0, 0, 1).unwrap();
+        assert_eq!(grant_low.payload_bytes, 375_000 / 8);
+        // At 10 Mbps, effective_bps is 80% (8 Mbps) without any overshoot halving.
+        let t2 = t1 + Duration::from_millis(100);
+        s.on_native_bw(10_000_000, t2);
+        assert_eq!(s.effective_bps(t2), 8_000_000);
+        let grant_high = s.ledger.frame_grant(t2, Duration::from_secs(1), 0, 0, 1).unwrap();
+        assert_eq!(grant_high.payload_bytes, 12_500_000 / 8);
     }
 }
