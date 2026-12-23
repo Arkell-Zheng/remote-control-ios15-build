@@ -2074,7 +2074,7 @@ fn post_cover_wake() {
     });
 }
 
-pub fn run_cover(name: &str) -> Result<()> {
+pub fn run_cover(_name: &str) -> Result<()> {
     use objc2::{MainThreadMarker, rc::autoreleasepool};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
@@ -2144,7 +2144,7 @@ pub fn run_cover(name: &str) -> Result<()> {
         post_cover_wake();
     })?;
 
-    let mut windows = autoreleasepool(|_| cover_windows(mtm, name));
+    let mut windows = autoreleasepool(|_| cover_windows(mtm));
     let level = block_local_input().context("privacy cover cannot block local input")?;
     println!("ready: {} display(s), local input blocked ({level} tap)", windows.len());
     std::io::stdout().flush()?;
@@ -2201,7 +2201,7 @@ pub fn run_cover(name: &str) -> Result<()> {
                 screens = now;
                 // The new windows go up before the old ones come down, so
                 // no moment shows the desktop.
-                let old = std::mem::replace(&mut windows, cover_windows(mtm, name));
+                let old = std::mem::replace(&mut windows, cover_windows(mtm));
                 for w in &old {
                     w.orderOut(None);
                 }
@@ -2226,25 +2226,16 @@ fn screen_frames(mtm: objc2::MainThreadMarker) -> Vec<(i64, i64, i64, i64)> {
 
 /// One cover window per screen: above everything, on every Space, clicks
 /// pass through, never key or main (the controller's typing goes to the app
-/// under it). Layer-backed with a solid `CALayer` background and compact
-/// `CATextLayer` labels instead of full-screen bitmap text subviews.
-fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-    use objc2::{MainThreadOnly, rc::Retained, runtime::AnyObject};
+/// under it). Layer-backed with a solid black `CALayer` background.
+fn cover_windows(mtm: objc2::MainThreadMarker) -> Vec<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use objc2::{MainThreadOnly, rc::Retained};
     use objc2_app_kit::{
         NSBackingStoreType, NSColor, NSScreen, NSWindow, NSWindowCollectionBehavior,
         NSWindowSharingType, NSWindowStyleMask,
     };
     use objc2_core_graphics::CGColor;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-    use objc2_quartz_core::{CATextLayer, kCAAlignmentCenter};
 
-    let title = tr("这台 Mac 正在被远程控制", "This Mac is being controlled remotely");
-    let sub = if crate::i18n::is_en() {
-        format!("Privacy screen is on for \"{name}\". The keyboard and mouse here are paused.")
-    } else {
-        format!("「{name}」开启了隐私屏，本机键盘鼠标暂时不可用")
-    };
-    let bg_cg = CGColor::new_srgb(0.06, 0.07, 0.09, 1.0);
+    let bg_cg = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
     let mut out = Vec::new();
     for screen in NSScreen::screens(mtm).iter() {
         let frame = screen.frame();
@@ -2259,7 +2250,7 @@ fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Ret
         };
         unsafe { win.setReleasedWhenClosed(false) };
         win.setLevel(unsafe { CGShieldingWindowLevel() } as isize);
-        win.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.07, 0.09, 1.0)));
+        win.setBackgroundColor(Some(&NSColor::blackColor()));
         win.setOpaque(true);
         win.setHasShadow(false);
         win.setIgnoresMouseEvents(true);
@@ -2275,23 +2266,6 @@ fn cover_windows(mtm: objc2::MainThreadMarker, name: &str) -> Vec<objc2::rc::Ret
             view.setWantsLayer(true);
             if let Some(root) = view.layer() {
                 root.setBackgroundColor(Some(&bg_cg));
-                let scale = screen.backingScaleFactor();
-                let (w, h) = (frame.size.width, frame.size.height);
-                let add_label = |text: &str, font_size: f64, alpha: f64, y: f64, height: f64| {
-                    let l = CATextLayer::new();
-                    let ns = NSString::from_str(text);
-                    let obj: &AnyObject = ns.as_ref();
-                    unsafe { l.setString(Some(obj)) };
-                    l.setFontSize(font_size);
-                    let fg = CGColor::new_srgb(1.0, 1.0, 1.0, alpha);
-                    l.setForegroundColor(Some(&fg));
-                    l.setAlignmentMode(unsafe { kCAAlignmentCenter });
-                    l.setContentsScale(scale);
-                    l.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, height)));
-                    root.addSublayer(&l);
-                };
-                add_label(title, 34.0, 0.92, h / 2.0 + 4.0, 46.0);
-                add_label(&sub, 17.0, 0.6, h / 2.0 - 34.0, 26.0);
             }
         }
         win.orderFrontRegardless();
