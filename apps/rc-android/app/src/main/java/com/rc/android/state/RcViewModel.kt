@@ -852,7 +852,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     val decoder = VideoDecoder(
         sessionGen = sessionGen,
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
-        onKeyDecoded = { token, epoch, frame -> RcNative.nativeKeyDecoded(token, epoch, frame) },
         onOutputSizeChanged = { token, width, height ->
             mainHandler.post {
                 _ui.update { it.withDecodedFrame(sessionGen.get(), token, width, height) }

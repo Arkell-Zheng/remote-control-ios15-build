@@ -122,7 +122,6 @@ object RcNative {
     const val WIN_WATCH_FULL = 2
 
     external fun nativeRequestKeyframe()
-    external fun nativeKeyDecoded(sessionToken: Long, epoch: Int, frame: Int)
     external fun nativeSetWatchWindows(mode: Int)
     external fun nativeSetQuality(
         fitW: Int,

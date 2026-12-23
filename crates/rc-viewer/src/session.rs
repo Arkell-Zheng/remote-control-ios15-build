@@ -228,7 +228,6 @@ pub struct ActiveSession {
     conn: Arc<Mutex<Option<Connection>>>,
     /// The session's own endpoint (只走中转 only; 自动 uses the lobby's).
     ep: Arc<Mutex<Option<Endpoint>>>,
-    key_decoded: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>>,
     /// Network changed: a redial waiting out its backoff tries at once.
     net_change: Arc<tokio::sync::Notify>,
     /// Latest requested wire throttle, including the special background pause value.
@@ -290,7 +289,6 @@ impl ActiveSession {
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
-        let key_decoded: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
         let net_change = Arc::new(tokio::sync::Notify::new());
         let is_away = audio.runtime.is_away();
         let throttle = Arc::new(AtomicU8::new(if is_away { THROTTLE_AWAY } else { 0 }));
@@ -329,7 +327,6 @@ impl ActiveSession {
             cancel.clone(),
             conn_slot.clone(),
             ep_slot.clone(),
-            key_decoded.clone(),
             net_change.clone(),
             cb,
             token,
@@ -355,7 +352,6 @@ impl ActiveSession {
             cancel,
             conn: conn_slot,
             ep: ep_slot,
-            key_decoded,
             net_change,
             throttle,
             away,
@@ -383,12 +379,6 @@ impl ActiveSession {
             });
         }
         self.net_change.notify_one();
-    }
-
-    pub fn on_key_decoded(&self, epoch: u32, frame: u32) {
-        if let Some(tx) = self.key_decoded.lock().unwrap().as_ref() {
-            let _ = tx.send(RxEvent::KeyDecoded { epoch, frame });
-        }
     }
 
     pub fn send(&self, msg: Msg) {
@@ -1544,7 +1534,6 @@ async fn run_session(
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
-    key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>>,
     net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
     token: u64,
@@ -1661,7 +1650,6 @@ async fn run_session(
         &cb,
         token,
     );
-    *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut seen_dpi = HashSet::new();
@@ -2187,7 +2175,6 @@ async fn run_session(
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
-        *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -3010,7 +2997,7 @@ mod tests {
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
         let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, input_rx, clip_rx,
-            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
+            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {
                 let conn = host.accept().await.unwrap().await.unwrap();

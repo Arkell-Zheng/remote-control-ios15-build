@@ -447,9 +447,6 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
             match decoded {
                 Ok(Some(pic)) => {
                     dstate.note_decode_ok();
-                    if f.header.key {
-                        send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
-                    }
                     crate::trace::mark(f.frame, "decoded", None);
                     let mut rs = sh.render.lock().unwrap();
                     rs.decoded += 1;

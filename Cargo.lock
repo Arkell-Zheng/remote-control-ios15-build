@@ -5185,6 +5185,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smithay-clipboard",
  "tokio",
  "tracing-subscriber",
  "vigem-client",

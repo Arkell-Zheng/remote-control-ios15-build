@@ -252,7 +252,7 @@ pub(super) fn run_connected(
                         current = None;
                         // Flush old-connection inputs and stale ephemeral messages while keeping
                         // persistent settings; dropping `current` immediately drops the old
-                        // connection's `conn_ctrl_rx` so its in-flight NeedKey/KeyReady can never
+                        // connection's `conn_ctrl_rx` so its in-flight NeedKey can never
                         // leak onto a subsequent connection.
                         let mut drained = Vec::new();
                         drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut drained);

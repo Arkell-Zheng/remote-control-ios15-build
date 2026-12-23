@@ -422,7 +422,7 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
-    /// Active `video_rx::run` event channel for `KeyDecoded` and `RestartEpoch`.
+    /// Active `video_rx::run` event channel for `RestartEpoch`.
     rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
 }
 

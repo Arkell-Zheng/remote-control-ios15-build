@@ -1,15 +1,15 @@
 //! Linux clipboard adapter for `clipsync` and the lobby.
 //! - X11: native `arboard` / X11 CLIPBOARD text + image sync (host X11 continues
 //!   to use `x11_clipboard` + `x11_clipfiles`).
-//! - Wayland: uses `wl-paste` / `wl-copy` when available without depending on
-//!   XWayland or `arboard` data-control.
+//! - Wayland: native `smithay-clipboard` bound to winit's `wl_display` handle.
+//!   Write on incoming remote text; read on viewer focus gain.
 
 use std::{
+    ffi::c_void,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    process::{Command, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    thread::JoinHandle,
+    thread::{JoinHandle, Thread},
     time::Duration,
 };
 
@@ -162,34 +162,59 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
-fn wayland_read_text() -> Option<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > MAX_TEXT {
-        return None;
+static WAYLAND_CLIPBOARD: Mutex<Option<smithay_clipboard::Clipboard>> = Mutex::new(None);
+static WAYLAND_WORKER: Mutex<Option<Thread>> = Mutex::new(None);
+static WAYLAND_FOCUS_SYNC: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct WaylandClipboardGuard;
+
+impl Drop for WaylandClipboardGuard {
+    fn drop(&mut self) {
+        detach_wayland();
     }
-    String::from_utf8(out.stdout).ok()
 }
 
-fn wayland_write(mime: &str, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child.stdin.take().unwrap().write_all(data);
-    let status = child.wait();
-    written?;
-    let status = status?;
-    if !status.success() {
-        bail!("wl-copy exited with {status}");
+/// # Safety
+///
+/// `display` must be a valid `*mut wl_display` that remains alive until the
+/// returned guard is dropped.
+pub(crate) unsafe fn attach_wayland(display: *mut c_void) -> WaylandClipboardGuard {
+    let cb = unsafe { smithay_clipboard::Clipboard::new(display) };
+    *WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    WaylandClipboardGuard
+}
+
+fn detach_wayland() {
+    let old = WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(old);
+}
+
+pub(crate) fn sync_on_focus() {
+    if !is_wayland() {
+        return;
     }
+    WAYLAND_FOCUS_SYNC.store(true, Ordering::Release);
+    if let Some(t) = WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        t.unpark();
+    }
+}
+
+fn wayland_read_text() -> Option<String> {
+    let text = WAYLAND_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .load()
+        .ok()?;
+    (!text.is_empty() && text.len() <= MAX_TEXT).then_some(text)
+}
+
+fn wayland_write_text(text: &str) -> Result<()> {
+    let guard = WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cb) = guard.as_ref() else {
+        bail!("Wayland clipboard is not attached to a window");
+    };
+    cb.store(text);
     Ok(())
 }
 
@@ -253,7 +278,7 @@ pub(crate) fn get_text() -> Option<String> {
 
 pub(crate) fn set_text(text: String) -> Result<()> {
     if is_wayland() {
-        return wayland_write("text/plain;charset=utf-8", text.as_bytes());
+        return wayland_write_text(&text);
     }
     with_x11(|cb| {
         cb.set_text(text)?;
@@ -318,12 +343,15 @@ impl Clipboard {
             baseline = true;
         }
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
+            if wayland {
+                *WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+            }
             while !stop_bg.load(Ordering::Acquire) {
                 let next = incoming.lock().unwrap().take();
                 if let Some(c) = next {
                     let res = match &c {
                         Content::Text(t) => if wayland {
-                            wayland_write("text/plain;charset=utf-8", t.as_bytes())
+                            wayland_write_text(t)
                         } else {
                             with_x11(|cb| Ok(cb.set_text(t.as_str())?))
                         },
@@ -341,20 +369,38 @@ impl Clipboard {
                         Err(e) => log!("clipboard: {e:#}"),
                     }
                 }
-                if !wayland && watch.as_ref().is_none_or(|w| w.take_changed())
-                    && let Ok(current) = read(watch.is_some())
-                {
-                    let digest = current.as_ref().map(Content::digest);
-                    if !baseline || digest != synced {
-                        let publish = baseline || watch.is_some(); // A real owner event is post-bind.
-                        baseline = true;
-                        synced = digest;
-                        if publish && let Some(c) = current && changed.send(Mutex::new(Some(c))).is_err() {
-                            return;
+                if wayland {
+                    if WAYLAND_FOCUS_SYNC.swap(false, Ordering::AcqRel)
+                        && let Some(c) = wayland_read_text().map(Content::Text)
+                    {
+                        let digest = Some(c.digest());
+                        if digest != synced {
+                            synced = digest;
+                            if changed.send(Mutex::new(Some(c))).is_err() {
+                                break;
+                            }
                         }
                     }
+                    std::thread::park();
+                } else {
+                    if watch.as_ref().is_none_or(|w| w.take_changed())
+                        && let Ok(current) = read(watch.is_some())
+                    {
+                        let digest = current.as_ref().map(Content::digest);
+                        if !baseline || digest != synced {
+                            let publish = baseline || watch.is_some(); // A real owner event is post-bind.
+                            baseline = true;
+                            synced = digest;
+                            if publish && let Some(c) = current && changed.send(Mutex::new(Some(c))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    std::thread::park_timeout(Duration::from_millis(300));
                 }
-                std::thread::park_timeout(Duration::from_millis(300));
+            }
+            if wayland {
+                *WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         })?;
         Ok(Clipboard { pending, stop, thread: Some(thread) })
@@ -378,7 +424,7 @@ impl Drop for Clipboard {
 
 pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
     if is_wayland() {
-        return wayland_write("image/png", &png_encode(img)?);
+        bail!("image clipboard is not supported natively on Wayland viewer");
     }
     with_x11(|cb| {
         cb.set_image(arboard::ImageData {

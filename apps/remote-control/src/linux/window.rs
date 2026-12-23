@@ -25,7 +25,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use egui::{Pos2, ViewportId};
 use egui_wgpu::wgpu;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
@@ -2207,6 +2207,8 @@ fn accumulate_wheel(rem: &mut (f64, f64), delta: MouseScrollDelta, scale: f64) -
 }
 
 struct ActiveViewer {
+    // Declared before `window` so `smithay_clipboard::Clipboard` drops while `wl_display` is still valid.
+    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
     window: Arc<Window>,
     ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -2256,6 +2258,13 @@ impl ViewerApp {
             .with_theme(Some(winit_theme()))
             .with_fullscreen(start_full.then_some(Fullscreen::Borderless(None)));
         let window = Arc::new(el.create_window(attrs).context("create Linux viewer window")?);
+        let wayland_clipboard = window.display_handle().ok().and_then(|h| match h.as_raw() {
+            RawDisplayHandle::Wayland(wl) => {
+                // SAFETY: `_wayland_clipboard` is dropped before `window` in `ActiveViewer`.
+                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
+            }
+            _ => None,
+        });
         window.set_ime_allowed(true);
 
         let gpu = GpuState::new(el.owned_display_handle(), window.clone(), start_full)?;
@@ -2298,6 +2307,7 @@ impl ViewerApp {
         }));
 
         Ok(ActiveViewer {
+            _wayland_clipboard: wayland_clipboard,
             window,
             ctx,
             egui_state,
@@ -3015,6 +3025,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                     frame_slot().set_minimized(false);
                     v.sync_auto_game_mouse();
                     v.sync_lock_keys();
+                    crate::clipboard::sync_on_focus();
                 }
                 v.sync_os_cursor();
                 let _ = v.egui_state.on_window_event(&v.window, &event);

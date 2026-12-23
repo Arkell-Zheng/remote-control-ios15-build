@@ -115,7 +115,7 @@ impl ByteLedger {
         self.outstanding += wire_bytes as u128 * BYTE;
     }
 
-    /// Clear outstanding debt once a reliable recovery keyframe is confirmed delivered (`KeyReady`).
+    /// Clear outstanding debt once a reliable recovery keyframe is accepted onto the stream.
     pub fn settle_outstanding(&mut self, now: Instant) {
         self.advance(now);
         self.outstanding = 0;

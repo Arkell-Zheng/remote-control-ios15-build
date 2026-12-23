@@ -422,7 +422,6 @@ fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
     matches!(
         msg,
         Msg::NeedKey { .. }
-            | Msg::KeyReady { .. }
             | Msg::Ping { .. }
             | Msg::Pong { .. }
     )
@@ -430,7 +429,7 @@ fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
 
 /// Drains `ctrl_rx`, dropping stale queued input events and per-connection epoch/ping
 /// messages while keeping persistent control messages in order. Connection-bound
-/// `NeedKey`/`KeyReady` messages travel on a dedicated per-connection channel.
+/// `NeedKey` messages travel on a dedicated per-connection channel.
 pub(super) fn drain_stale_inputs_for_reconnect(
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
     kept: &mut Vec<StampedMsg>,
@@ -627,7 +626,6 @@ mod tests {
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl.send(Msg::LockKeys { valid: 7, mask: 2 }).unwrap();
         ctrl.send(Msg::NeedKey { epoch: 5 }).unwrap();
-        ctrl.send(Msg::KeyReady { epoch: 5, frame: 10 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 

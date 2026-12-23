@@ -1095,7 +1095,6 @@ async fn handle(
                 ch.key_wake.notify_one();
             }
         }
-        Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
         Msg::SetCodec { hevc, yuv444, epoch } => {
             ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
         }

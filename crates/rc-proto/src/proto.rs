@@ -769,8 +769,6 @@ pub enum Msg {
     ReleaseAll,
     /// Viewer requests one reliable recovery frame for this epoch.
     NeedKey { epoch: u32 },
-    /// Viewer decoded the requested frame and can accept dependent frames.
-    KeyReady { epoch: u32, frame: u32 },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     /// Host -> viewer, sent before the first frame and whenever the stream changes.
@@ -1199,7 +1197,6 @@ impl Msg {
             Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
             Msg::NeedKey { .. } => 7,
-            Msg::KeyReady { .. } => 103,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1364,7 +1361,6 @@ impl Msg {
                 w.u8(*active as u8);
             }
             Msg::NeedKey { epoch } => { w.u32(*epoch); }
-            Msg::KeyReady { epoch, frame } => { w.u32(*epoch).u32(*frame); }
             Msg::ReleaseAll
             | Msg::SendSas
             | Msg::CursorHidden
@@ -1630,14 +1626,10 @@ impl Msg {
                 Msg::LockKeys { valid, mask }
             }
             6 => Msg::ReleaseAll,
-            7 | 103 => {
+            7 => {
                 let epoch = r.u32()?;
-                let msg = match tag {
-                    7 => Msg::NeedKey { epoch },
-                    _ => Msg::KeyReady { epoch, frame: r.u32()? },
-                };
                 if !r.0.is_empty() { bail!("trailing key epoch bytes"); }
-                msg
+                Msg::NeedKey { epoch }
             }
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
@@ -1900,7 +1892,6 @@ mod tests {
         let frame = 0x90ab_cdef;
         for (msg, wire) in [
             (Msg::NeedKey { epoch }, vec![0, 0, 0, 5, 7, 1, 2, 3, 4]),
-            (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 103, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
         ] {
             assert_eq!(msg.encode(), wire);
             let body = &wire[4..];
@@ -2050,7 +2041,6 @@ mod tests {
             Msg::LockKeys { valid: 7, mask: 7 },
             Msg::ReleaseAll,
             Msg::NeedKey { epoch: 9 },
-            Msg::KeyReady { epoch: 9, frame: 17 },
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
             Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },

@@ -33,6 +33,7 @@ desktop = [
     "dep:pollster",
     "dep:ksni",
     "dep:arboard",
+    "dep:smithay-clipboard",
     "tokio/process",
     "dep:libpulse-binding",
     "rc-node/doctor",
@@ -96,6 +97,7 @@ winit = { version = "0.30.13", default-features = false, features = ["x11", "way
 egui-wgpu = { version = "0.35", features = ["winit"], optional = true }
 pollster = { version = "0.4", optional = true }
 arboard = { version = "3", default-features = false, optional = true }
+smithay-clipboard = { version = "0.7", optional = true }
 ksni = { version = "0.3", features = ["blocking"], optional = true }
 libpulse-binding = { version = "2.30", optional = true }
 

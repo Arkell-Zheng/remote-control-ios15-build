@@ -2,6 +2,16 @@ use super::*;
 
 pub(super) const LINGER: Duration = Duration::from_secs(60);
 pub(super) const TERM_LINGER: Duration = Duration::from_secs(600);
+#[cfg(feature = "desktop")]
+const PRIMARY_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(any(test, feature = "desktop"))]
+async fn acquire_primary_desktop_lock(
+    lock: &tokio::sync::Mutex<()>,
+    timeout: Duration,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    tokio::time::timeout(timeout, lock.lock()).await.ok()
+}
 
 // Each admission retains the exact slot it acquired. A disconnected worker
 // may finish after a replacement, even one with the same device ID.
@@ -192,7 +202,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
-    #[cfg(all(target_os = "macos", feature = "desktop"))]
     let primary = hello.private_grant.is_none() && hello.caps & proto::CAN_DETACHED_DISPLAY == 0;
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
@@ -245,6 +254,37 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     if hello.caps & proto::CAN_DETACHED_DISPLAY == 0 {
         sh.files.desktops.lock().unwrap().insert(conn.stable_id(), (device, hello.vdisplay.read_only));
     }
+    let _primary_guard = if primary {
+        match acquire_primary_desktop_lock(&sh.primary_desktop_lock, PRIMARY_TAKEOVER_TIMEOUT).await {
+            Some(guard) if conn.close_reason().is_none() && !token.load(std::sync::atomic::Ordering::SeqCst) => {
+                Some(guard)
+            }
+            Some(guard) => {
+                drop(guard);
+                sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
+                if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
+                    log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
+                }
+                sh.changed();
+                return;
+            }
+            None => {
+                log!(
+                    "primary desktop takeover timed out waiting for previous capture to release ({name}, {})",
+                    device.fmt_short()
+                );
+                conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"previous session did not release capture");
+                sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
+                if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
+                    log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
+                }
+                sh.changed();
+                return;
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(linux_desktop)]
     let r = host::session(
         conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control,
@@ -1878,4 +1918,41 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     node.stop().await;
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn primary_desktop_lock_serializes_takeover_and_times_out() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = acquire_primary_desktop_lock(&lock, Duration::from_millis(200))
+        .await
+        .expect("uncontended lock should succeed");
+
+    // Holding the lock beyond the timeout must return None.
+    assert!(acquire_primary_desktop_lock(&lock, Duration::from_millis(40)).await.is_none());
+
+    // A queued successor must wait until the previous session releases the lock.
+    let entered = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let lock2 = lock.clone();
+    let entered2 = entered.clone();
+    tokio::spawn(async move {
+        let _next = acquire_primary_desktop_lock(&lock2, Duration::from_secs(2))
+            .await
+            .expect("successor should acquire after release");
+        entered2.store(true, Ordering::SeqCst);
+        let _ = done_tx.send(());
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!entered.load(Ordering::SeqCst));
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_millis(200), done_rx)
+        .await
+        .expect("successor should enter promptly after release")
+        .expect("channel should complete");
+    assert!(entered.load(Ordering::SeqCst));
 }

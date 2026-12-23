@@ -173,9 +173,6 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                 match dec.decode(&f.data, f.header.hevc, f.header.key, f.header.yuv444) {
                     Ok(Some(pic)) => {
                         decode_fails = 0;
-                        if f.header.key {
-                            super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
-                        }
                         let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let size = (f.header.width as u32, f.header.height as u32);
                         decode_throttle.note_decode((size, f.header.hevc, f.header.yuv444), decode_ms);

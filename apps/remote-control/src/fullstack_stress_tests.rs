@@ -4,7 +4,7 @@
 //! 5-stage channel emulator:
 //!   SyntheticEncoder -> VideoTx (ByteLedger + standing-queue gate + RTX + STREAM_KEYFRAME)
 //!   -> iroh QUIC (Bbr3) -> 5-stage proxy -> video_rx::run (Assembler + Reorder)
-//!   -> FrameQueue (8-frame cap) -> SyntheticDecoder -> control stream (NeedKey/KeyReady/Ping/Pong)
+//!   -> FrameQueue (8-frame cap) -> SyntheticDecoder -> control stream (NeedKey/Ping/Pong)
 //!
 //! Run full-stack hell-tier suite:
 //!   `cargo test -p remote-control fullstack_stress_tests -- --ignored --nocapture --test-threads=1`
@@ -484,7 +484,6 @@ struct FullStackRig {
     _viewer_ctrl_tx: mpsc::UnboundedSender<Msg>,
     pong_rtts_ms: Arc<Mutex<Vec<f64>>>,
     need_key_count: Arc<AtomicU64>,
-    key_ready_count: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -591,7 +590,6 @@ impl FullStackRig {
         let pong_rtts_ms = Arc::new(Mutex::new(Vec::new()));
         let pings_sent = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
         let need_key_count = Arc::new(AtomicU64::new(0));
-        let key_ready_count = Arc::new(AtomicU64::new(0));
 
         // Viewer -> Host control writer.
         let pings_w = pings_sent.clone();
@@ -606,20 +604,15 @@ impl FullStackRig {
             }
         });
 
-        // Host control reader (handles NeedKey, KeyReady, Ping -> Pong).
+        // Host control reader (handles NeedKey, Ping -> Pong).
         let vtx_c = video_tx.clone();
         let nk_cnt = need_key_count.clone();
-        let kr_cnt = key_ready_count.clone();
         let h_ctrl_reader = tokio::spawn(async move {
             while let Some(msg) = read_msg(&mut h_ctrl_recv).await {
                 match msg {
                     Msg::NeedKey { epoch } => {
                         nk_cnt.fetch_add(1, Ordering::Relaxed);
                         vtx_c.on_need_key(epoch);
-                    }
-                    Msg::KeyReady { epoch, frame } => {
-                        kr_cnt.fetch_add(1, Ordering::Relaxed);
-                        vtx_c.on_key_ready(epoch, frame);
                     }
                     Msg::Ping { t_us } => {
                         let _ = write_msg(&mut h_ctrl_send, &Msg::Pong { t_us }).await;
@@ -701,7 +694,6 @@ impl FullStackRig {
             _viewer_ctrl_tx: viewer_ctrl_tx,
             pong_rtts_ms,
             need_key_count,
-            key_ready_count,
             stop,
             tasks: vec![proxy_task, v_ctrl_writer, h_ctrl_reader, v_ctrl_reader, v_uni_reader, vrx_task, ping_task],
         }
@@ -774,9 +766,6 @@ fn spawn_decoder(
             for f in batch.drain(..) {
                 let is_key = f.header.key;
                 let len = f.data.len();
-                if is_key {
-                    let _ = rx_ev.send(RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
-                }
                 decoded.push((Instant::now(), is_key, len));
             }
         }
@@ -843,7 +832,6 @@ fn e2e1_5g_idle_burst_closed_loop() {
         rtts.sort_by(|a, b| a.total_cmp(b));
         let p95_ctrl = pct(&rtts, 95);
         let nk = rig.need_key_count.load(Ordering::Relaxed);
-        let kr = rig.key_ready_count.load(Ordering::Relaxed);
         let stats = rig.video_tx.take_stats();
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
@@ -859,7 +847,7 @@ fn e2e1_5g_idle_burst_closed_loop() {
         }
         let zero_secs = burst_fps.iter().filter(|&&f| f == 0).count();
         eprintln!(
-            "[E2E-1] pre_idle={:.1}Mbps post_idle={:.1}Mbps burst_fps={:?} (0fps={}) ctrl_p95={:.1}ms (pongs={}) nk={nk} kr={kr} tx_frames={} skip_pm={} | fwd={}",
+            "[E2E-1] pre_idle={:.1}Mbps post_idle={:.1}Mbps burst_fps={:?} (0fps={}) ctrl_p95={:.1}ms (pongs={}) nk={nk} tx_frames={} skip_pm={} | fwd={}",
             pre_idle_bps / 1e6, post_idle_bps / 1e6, burst_fps, zero_secs, p95_ctrl, rtts.len(), stats.fps, stats.skipped_pm, profile.fwd.telemetry.summary()
         );
         assert!(rtts.len() >= 36, "E2E-1 too few Phase 3 control Pongs received: {} (need >= 36)", rtts.len());
@@ -954,7 +942,6 @@ fn e2e3_rtt_shift_continuity_under_loss() {
         sleep(Duration::from_millis(300)).await;
 
         let nk = rig.need_key_count.load(Ordering::Relaxed);
-        let kr = rig.key_ready_count.load(Ordering::Relaxed);
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
 
@@ -967,21 +954,20 @@ fn e2e3_rtt_shift_continuity_under_loss() {
         }
         let zero_secs = per_sec.iter().filter(|&&f| f == 0).count();
         eprintln!(
-            "[E2E-3] per_sec={per_sec:?} (0fps={zero_secs}) need_keys={nk} key_readies={kr} | fwd={}",
+            "[E2E-3] per_sec={per_sec:?} (0fps={zero_secs}) need_keys={nk} | fwd={}",
             profile.fwd.telemetry.summary()
         );
         assert_eq!(zero_secs, 0, "E2E-3 RTT shift caused 0-fps second: {per_sec:?}");
         assert!(decoded.len() >= 120, "E2E-3 too few frames decoded across RTT shifts: {}", decoded.len());
-        assert!(kr + 1 >= nk, "E2E-3 recovery KeyReady fell behind NeedKey: nk={nk} kr={kr}");
     });
 }
 
 // ---------------------------------------------------------------------------
-// E2E-4: Slow Decoder Backpressure (FrameQueue Overflow) -> NeedKey -> KeyReady Recovery
+// E2E-4: Slow Decoder Backpressure (FrameQueue Overflow) -> NeedKey Recovery
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "hell-tier E2E-4: decoder stall -> FrameQueue overflow -> STREAM_KEYFRAME -> KeyReady recovery"]
+#[ignore = "hell-tier E2E-4: decoder stall -> FrameQueue overflow -> STREAM_KEYFRAME recovery"]
 fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
     #[cfg(windows)]
     let _timer = HighResTimer::acquire();
@@ -1008,7 +994,6 @@ fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
         sleep(Duration::from_millis(300)).await;
 
         let nk = rig.need_key_count.load(Ordering::Relaxed);
-        let kr = rig.key_ready_count.load(Ordering::Relaxed);
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
         let last_2s = decoded
@@ -1020,11 +1005,10 @@ fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
             .count();
 
         eprintln!(
-            "[E2E-4] total_decoded={} last_2s={last_2s} need_keys={nk} key_readies={kr}",
+            "[E2E-4] total_decoded={} last_2s={last_2s} need_keys={nk}",
             decoded.len()
         );
         assert!(nk >= 2, "E2E-4 decoder stalls should trigger >= 2 NeedKey recoveries (got {nk})");
-        assert!(kr >= 2, "E2E-4 viewer must complete >= 2 KeyReady handshakes (got {kr})");
         assert!(last_2s >= 40, "E2E-4 failed to resume smooth fps after recovery: last_2s={last_2s}");
     });
 }
@@ -1101,7 +1085,6 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
         sleep(Duration::from_millis(300)).await;
 
         let nk = rig.need_key_count.load(Ordering::Relaxed);
-        let kr = rig.key_ready_count.load(Ordering::Relaxed);
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
 
@@ -1117,7 +1100,7 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
             }
         }
         eprintln!(
-            "[E2E-5] post_2s_96ms_fps={p2_fps:?} post_3.2s_45ms_fps={p3_fps:?} need_keys={nk} key_readies={kr} | fwd={}",
+            "[E2E-5] post_2s_96ms_fps={p2_fps:?} post_3.2s_45ms_fps={p3_fps:?} need_keys={nk} | fwd={}",
             profile.fwd.telemetry.summary()
         );
         assert!(

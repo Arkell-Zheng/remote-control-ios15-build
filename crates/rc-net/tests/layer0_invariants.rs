@@ -338,7 +338,6 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
 
     let mut sent_key_epochs = HashSet::<u32>::new();
     let mut inflight_key: Option<(u32, u32, Duration)> = None;
-    let mut pending_decode: Option<(u32, u32, Duration)> = None;
     let mut delivered_before_blackout = 0u32;
     let mut delivered_after_recovery = 0u32;
     let mut recovered_at: Option<Duration> = None;
@@ -346,7 +345,6 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
     let blackout_start = Duration::from_millis(600);
     let blackout_end = Duration::from_millis(900);
     let stream_delay = Duration::from_millis(30);
-    let decode_delay = Duration::from_millis(10);
 
     let send_p_frame = |net: &mut Link<Vec<u8>>,
                         enc: &mut FrameEncoder,
@@ -400,19 +398,10 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
                 frame,
                 len: payload.len() as u32,
             };
-            if let Some(d) = reorder.keyframe_received(key_hdr, payload.into(), now) {
-                pending_decode = Some((d.epoch, d.frame, t + decode_delay));
-            }
-        }
-
-        // Confirm keyframe decode -> Msg::KeyReady opens the P-frame gate.
-        if let Some((epoch, frame, done_at)) = pending_decode
-            && t >= done_at
-        {
-            pending_decode = None;
-            let ready = reorder.key_decoded(epoch, frame);
-            assert_eq!(ready, Some(Msg::KeyReady { epoch, frame }));
-            if epoch == 2 && recovered_at.is_none() {
+            if let Some(d) = reorder.keyframe_received(key_hdr, payload.into(), now)
+                && d.epoch == 2
+                && recovered_at.is_none()
+            {
                 recovered_at = Some(t);
             }
         }
@@ -487,7 +476,7 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
     assert_eq!(sent_key_epochs.len(), 2);
     assert!(
         reorder.recovered.is_some(),
-        "recovered duration must be recorded after key_decoded"
+        "recovered duration must be recorded after keyframe_received"
     );
     assert!(
         delivered_after_recovery >= 10,

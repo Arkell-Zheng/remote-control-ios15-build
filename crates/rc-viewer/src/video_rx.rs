@@ -54,7 +54,6 @@ pub enum FramePush {
 /// stays the single owner of `Reorder` and `Assembler`.
 pub enum RxEvent {
     Keyframe { header: KeyframeStreamHeader, payload: Bytes },
-    KeyDecoded { epoch: u32, frame: u32 },
     /// Restart recovery; when `Some(epoch)`, only restart if that epoch is still active.
     RestartEpoch(Option<u32>),
 }
@@ -222,6 +221,9 @@ pub async fn run(
                     RxEvent::Keyframe { header, payload } => {
                         let bytes = payload.len();
                         if let Some(d) = rx.ro.keyframe_received(header, payload, now) {
+                            if let Some((after, still)) = rx.ro.recovered.take() {
+                                sample(Sample::Recovered(after, still));
+                            }
                             sample(Sample::Picture {
                                 frame: d.frame,
                                 host_us: d.header.host_us,
@@ -232,14 +234,6 @@ pub async fn run(
                             if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
                                 return;
                             }
-                        }
-                    }
-                    RxEvent::KeyDecoded { epoch, frame } => {
-                        if let Some(msg) = rx.ro.key_decoded(epoch, frame) {
-                            let _ = ctrl.send(msg);
-                        }
-                        if let Some((after, still)) = rx.ro.recovered.take() {
-                            sample(Sample::Recovered(after, still));
                         }
                     }
                     RxEvent::RestartEpoch(target_epoch) => {
@@ -364,7 +358,7 @@ mod tests {
         let (kh, payload) = make_keyframe_stream(epoch, 10, &[10u8; 12]);
         let key = rx.ro.keyframe_received(kh, payload, now).expect("keyframe accepted");
         assert_eq!((key.epoch, key.frame), (epoch, 10));
-        assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
+        assert_eq!(rx.ro.next(), Some(11));
         epoch
     }
 
@@ -414,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn keyframe_stream_gating_opens_after_key_decoded() {
+    fn keyframe_stream_gating_opens_immediately_on_keyframe_received() {
         let now = Instant::now();
         let mut rx = Pictures::new();
         assert_eq!(rx.ro.tick(now), Some(Msg::NeedKey { epoch: 1 }));
@@ -423,11 +417,11 @@ mod tests {
         let (stale_kh, stale_payload) = make_keyframe_stream(0, 1, &[1u8; 8]);
         assert!(rx.ro.keyframe_received(stale_kh, stale_payload, now).is_none());
 
-        // Matching epoch keyframe requires key_decoded to emit KeyReady and open P-frame gate.
+        // Matching epoch keyframe immediately opens the P-frame gate.
         let (kh, payload) = make_keyframe_stream(1, 1, &[1u8; 8]);
         let key = rx.ro.keyframe_received(kh, payload, now).expect("current epoch keyframe");
         assert_eq!(key.frame, 1);
-        assert_eq!(rx.ro.key_decoded(1, 1), Some(Msg::KeyReady { epoch: 1, frame: 1 }));
+        assert_eq!(rx.ro.next(), Some(2));
 
         let mut enc = FrameEncoder::new();
         let fh = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 2 };

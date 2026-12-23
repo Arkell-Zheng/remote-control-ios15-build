@@ -2297,14 +2297,6 @@ impl Engine {
         }
     }
 
-    pub fn on_key_decoded(&self, session_token: u64, epoch: u32, frame: u32) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref()
-            && s.token == session_token
-        {
-            s.on_key_decoded(epoch, frame);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn set_quality(
         &self,

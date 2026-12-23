@@ -24,6 +24,8 @@ pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
 const BEHIND_MAX: u32 = 8;
+/// Floor for re-requesting a recovery keyframe while waiting on `STREAM_KEYFRAME`.
+const WAIT_KEY_MIN: Duration = Duration::from_secs(2);
 
 pub struct Delivered {
     /// Generation stamped by the sender; keep it with the frame through decoder output.
@@ -39,8 +41,7 @@ pub struct Delivered {
 enum Phase {
     #[default]
     Start,
-    Waiting,
-    Decoding { frame: u32, received: Instant },
+    Waiting { since: Option<Instant> },
     Playing { next: u32 },
 }
 
@@ -56,7 +57,7 @@ pub struct Reorder {
     newest: Option<u32>,
     lost_at: Option<Instant>,
     last_out: Option<Instant>,
-    /// Time to receive a usable recovery frame, published only after decoder confirmation.
+    /// Time to receive a usable recovery keyframe on `STREAM_KEYFRAME`.
     pub recovered: Option<(Duration, Option<Duration>)>,
     pub key_requests: u64,
     pub lost: u64,
@@ -77,18 +78,22 @@ impl Reorder {
         }
     }
 
+    fn waiting_timeout(&self) -> Duration {
+        WAIT_KEY_MIN.max(self.rtt.saturating_mul(4))
+    }
+
     /// A display/codec change or cancelled recovery explicitly supersedes this generation.
     /// A late cancellation may not restart a newer generation.
     pub fn restart_epoch(&mut self, epoch: u32) -> Option<Msg> {
         if epoch != self.epoch {
             return None;
         }
-        Some(self.request_key())
+        Some(self.request_key(None))
     }
 
     /// The decoder dropped a frame and its dependents. Repeated loss reports do nothing.
     pub fn mark_need_key(&mut self, epoch: u32, now: Instant) -> Option<Msg> {
-        if epoch == self.epoch && matches!(self.phase, Phase::Decoding { .. } | Phase::Playing { .. }) {
+        if epoch == self.epoch && matches!(self.phase, Phase::Playing { .. }) {
             Some(self.lose_chain(now))
         } else {
             None
@@ -98,12 +103,12 @@ impl Reorder {
     fn lose_chain(&mut self, now: Instant) -> Msg {
         self.lost += 1;
         self.lost_at = Some(now);
-        self.request_key()
+        self.request_key(Some(now))
     }
 
-    fn request_key(&mut self) -> Msg {
+    fn request_key(&mut self, since: Option<Instant>) -> Msg {
         self.epoch = self.epoch.wrapping_add(1);
-        self.phase = Phase::Waiting;
+        self.phase = Phase::Waiting { since };
         self.recovered = None;
         self.pending.clear();
         self.incomplete.clear();
@@ -115,32 +120,22 @@ impl Reorder {
         Msg::NeedKey { epoch: self.epoch }
     }
 
-    /// The complete keyframe from STREAM_KEYFRAME. Return it for decoding exactly once.
-    /// Neither reception nor decoder enqueue opens the P-frame gate.
+    /// The complete keyframe from `STREAM_KEYFRAME`. Immediately opens `Phase::Playing`
+    /// without waiting for a decoder round-trip acknowledgement.
     pub fn keyframe_received(&mut self, h: KeyframeStreamHeader, payload: bytes::Bytes, now: Instant) -> Option<Delivered> {
-        if h.epoch != self.epoch || !matches!(self.phase, Phase::Waiting) || payload.len() != h.len as usize {
+        if h.epoch != self.epoch || !matches!(self.phase, Phase::Waiting { .. }) || payload.len() != h.len as usize {
             return None;
         }
         let (header, _) = FrameHeader::parse(&payload)?;
         if !header.key || !matches!((h.codec, header.hevc, header.yuv444), (0, false, false) | (1, true, false) | (2, true, true)) {
             return None;
         }
-        self.phase = Phase::Decoding { frame: h.frame, received: now };
-        Some(Delivered { epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
-    }
-
-    /// Call only when the decoder actually outputs the keyframe image.
-    pub fn key_decoded(&mut self, epoch: u32, frame: u32) -> Option<Msg> {
-        let Phase::Decoding { frame: expected, received } = self.phase else { return None };
-        if epoch != self.epoch || frame != expected {
-            return None;
-        }
-        self.phase = Phase::Playing { next: frame.wrapping_add(1) };
+        self.phase = Phase::Playing { next: h.frame.wrapping_add(1) };
         self.recovered = self.lost_at.take().map(|t| {
-            (received.duration_since(t), self.last_out.map(|before| received.duration_since(before)))
+            (now.duration_since(t), self.last_out.map(|before| now.duration_since(before)))
         });
-        self.last_out = Some(received);
-        Some(Msg::KeyReady { epoch, frame })
+        self.last_out = Some(now);
+        Some(Delivered { epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
     }
 
     /// Only datagrams in the live reference chain participate in selective repair.
@@ -249,10 +244,12 @@ impl Reorder {
         self.last_out = Some(now);
     }
 
-    /// Earliest time without new input at which a resend or loss decision is due.
+    /// Earliest time without new input at which a resend, loss, or wait-key retry is due.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if matches!(self.phase, Phase::Start) {
-            return Some(now);
+        match self.phase {
+            Phase::Start => return Some(now),
+            Phase::Waiting { since } => return Some(since.unwrap_or(now) + self.waiting_timeout()),
+            Phase::Playing { .. } => {}
         }
         let n = self.next()?;
         // Loss expiry is strict; resend thresholds are inclusive.
@@ -277,10 +274,16 @@ impl Reorder {
         earliest
     }
 
-    /// The initial tick requests the first epoch. No retries while waiting for the stream or decoder.
+    /// The initial tick requests the first epoch. While waiting, retries after `waiting_timeout`.
     pub fn tick(&mut self, now: Instant) -> Option<Msg> {
-        if matches!(self.phase, Phase::Start) {
-            return Some(self.request_key());
+        match self.phase {
+            Phase::Start => return Some(self.request_key(Some(now))),
+            Phase::Waiting { ref mut since } => {
+                let t = *since.get_or_insert(now);
+                return (now.duration_since(t) >= self.waiting_timeout())
+                    .then(|| self.request_key(Some(now)));
+            }
+            Phase::Playing { .. } => {}
         }
         let n = self.next()?;
         let gap = self.gap_since.is_some_and(|t| now.duration_since(t) > self.waits(n).0);
@@ -312,19 +315,18 @@ mod tests {
     }
 
     fn need(epoch: u32) -> Option<Msg> { Some(Msg::NeedKey { epoch }) }
-    fn ready(epoch: u32, frame: u32) -> Option<Msg> { Some(Msg::KeyReady { epoch, frame }) }
 
-    fn decode(r: &mut Reorder, epoch: u32, id: u32, t: Instant) {
+    fn open_stream(r: &mut Reorder, epoch: u32, id: u32, t: Instant) {
         let key = receive(r, frame(epoch, id, true, t)).unwrap();
         assert_eq!(&key.data[..], &[0, 0, 1, 0x65]);
         assert_eq!((key.epoch, key.frame), (epoch, id));
-        assert_eq!(r.key_decoded(epoch, id), ready(epoch, id));
+        assert_eq!(r.next(), Some(id.wrapping_add(1)));
     }
 
     fn playing(t: Instant) -> Reorder {
         let mut r = Reorder { rtt: Duration::from_millis(20), ..Default::default() };
         assert_eq!(r.tick(t), need(1));
-        decode(&mut r, 1, 0, t);
+        open_stream(&mut r, 1, 0, t);
         r
     }
 
@@ -350,48 +352,41 @@ mod tests {
             let bytes = bytes::Bytes::from(payload);
             assert!(r.keyframe_received(header, bytes.slice(..bytes.len() - 1), t).is_none());
             assert!(r.keyframe_received(KeyframeStreamHeader { codec: (codec + 1) % 3, ..header }, bytes.clone(), t).is_none());
-            assert_eq!(r.key_decoded(epoch, 7), None);
             let delivered = r.keyframe_received(header, bytes, t).unwrap();
             assert_eq!((delivered.epoch, delivered.frame, delivered.header, delivered.data), (epoch, 7, key.header, key.data));
-            assert_eq!(r.key_decoded(epoch, 7), ready(epoch, 7));
+            assert_eq!(r.next(), Some(8));
             assert_eq!(r.restart_epoch(epoch), need(epoch + 1));
         }
     }
 
     #[test]
-    fn first_key_requires_stream_and_actual_matching_decode() {
+    fn first_key_stream_immediately_opens_p_frames_and_waiting_times_out() {
         let t = Instant::now();
-        let later = t + Duration::from_secs(20);
         let mut r = Reorder::default();
         assert_eq!(r.next_deadline(t), Some(t));
         assert_eq!(r.tick(t), need(1));
-        assert_eq!(r.tick(later), None);
-        assert_eq!(r.key_decoded(1, 10), None);
+        assert_eq!(r.next_deadline(t), Some(t + WAIT_KEY_MIN));
+        assert_eq!(r.tick(t + WAIT_KEY_MIN - Duration::from_millis(1)), None);
+        assert_eq!(r.tick(t + WAIT_KEY_MIN), need(2));
         for id in 10..50 {
-            r.on_shard(1, id, t);
-            assert!(push(&mut r, 1, id, true, t).is_empty());
+            r.on_shard(2, id, t);
+            assert!(push(&mut r, 2, id, true, t).is_empty());
         }
-        assert!(receive(&mut r, frame(1, 10, false, t)).is_none());
-        assert!(receive(&mut r, frame(2, 10, true, t)).is_none());
-        assert!(receive(&mut r, frame(1, 10, true, t)).is_some());
-        assert!(receive(&mut r, frame(1, 12, true, t)).is_none());
-        assert_eq!(r.key_decoded(1, 11), None);
-        assert_eq!(r.key_decoded(2, 10), None);
-        assert!(push(&mut r, 1, 11, false, t).is_empty());
-        assert_eq!(r.next(), None);
-        assert_eq!(r.next_deadline(later), None);
-        assert!(r.resends(later).is_empty());
-        assert_eq!(r.key_decoded(1, 10), ready(1, 10));
-        assert_eq!(r.key_decoded(1, 10), None);
+        assert!(receive(&mut r, frame(2, 10, false, t)).is_none());
         assert!(receive(&mut r, frame(1, 10, true, t)).is_none());
-        assert_eq!(push(&mut r, 1, 11, false, later), [11]);
-        assert_eq!((r.key_requests, r.lost, r.resend_asked), (1, 0, 0));
+        assert!(receive(&mut r, frame(2, 10, true, t)).is_some());
+        assert!(receive(&mut r, frame(2, 12, true, t)).is_none());
+        assert_eq!(r.next(), Some(11));
+        assert_eq!(r.next_deadline(t + WAIT_KEY_MIN), None);
+        assert!(r.resends(t + WAIT_KEY_MIN).is_empty());
+        assert_eq!(push(&mut r, 2, 11, false, t + WAIT_KEY_MIN), [11]);
+        assert_eq!((r.key_requests, r.lost, r.resend_asked), (2, 0, 0));
     }
 
     #[test]
     fn one_request_per_break_cancel_inflight_and_drop_stale_events_even_on_frame_id_reuse() {
         let t = Instant::now();
-        let later = t + Duration::from_secs(2);
+        let later = t + Duration::from_millis(500);
         let mut r = playing(t);
         r.on_shard(1, 2, t);
         assert!(push(&mut r, 1, 2, false, t).is_empty());
@@ -400,21 +395,18 @@ mod tests {
         assert_eq!(r.mark_need_key(2, later), None);
         assert!(r.resends(later).is_empty());
         assert!(receive(&mut r, frame(2, 0, true, later)).is_some());
+        assert_eq!(r.recovered, Some((later - t, Some(later - t))));
         assert_eq!(r.restart_epoch(2), need(3));
         assert_eq!(r.restart_epoch(2), None);
         assert!(receive(&mut r, frame(2, 0, true, later)).is_none());
         assert!(receive(&mut r, frame(3, 0, true, later)).is_some());
-        assert_eq!(r.key_decoded(2, 0), None);
-        assert_eq!(r.next(), None);
+        assert_eq!(r.next(), Some(1));
         assert_eq!(r.recovered, None);
-        assert_eq!(r.key_decoded(3, 0), ready(3, 0));
-        assert_eq!(r.recovered, Some((later - t, Some(later - t))));
         for old in [1, 2] {
             r.on_shard(old, 2, later);
             assert!(push(&mut r, old, 1, false, later).is_empty());
             assert!(push(&mut r, old, 6, true, later).is_empty());
             assert_eq!(r.mark_need_key(old, later), None);
-            assert_eq!(r.key_decoded(old, 0), None);
         }
         assert_eq!(r.next_deadline(later), None);
         assert_eq!(push(&mut r, 3, 1, false, later), [1]); // No buffered P2 from epoch 1.
@@ -424,19 +416,19 @@ mod tests {
     }
 
     #[test]
-    fn restart_before_key_arrival_discards_old_stream_and_does_not_repeat_by_timer() {
+    fn restart_before_key_arrival_discards_old_stream_and_retries_after_timeout() {
         let t = Instant::now();
-        let mut r = Reorder::default();
+        let mut r = Reorder { rtt: Duration::from_secs(1), ..Default::default() };
         assert_eq!(r.tick(t), need(1));
         assert_eq!(r.restart_epoch(1), need(2));
         assert!(receive(&mut r, frame(1, 90, true, t)).is_none());
-        for ms in [4, 300, 2000, 30_000] {
-            let now = t + Duration::from_millis(ms);
-            assert_eq!(r.tick(now), None);
-            assert_eq!(r.next_deadline(now), None);
-        }
-        decode(&mut r, 2, 1, t);
-        assert_eq!(push(&mut r, 2, 2, false, t), [2]);
+        // RTT-scaled waiting timeout: max(2s, 4 * 1s) = 4s.
+        assert_eq!(r.tick(t + Duration::from_secs(1)), None);
+        assert_eq!(r.next_deadline(t + Duration::from_secs(1)), Some(t + Duration::from_secs(5)));
+        assert_eq!(r.tick(t + Duration::from_secs(4)), None);
+        assert_eq!(r.tick(t + Duration::from_secs(5)), need(3));
+        open_stream(&mut r, 3, 1, t + Duration::from_secs(5));
+        assert_eq!(push(&mut r, 3, 2, false, t + Duration::from_secs(5)), [2]);
     }
 
     #[test]
@@ -452,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_loss_drops_deltas_and_recovery_requires_decode() {
+    fn gap_loss_drops_deltas_and_stream_key_opens_recovery() {
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
         let mut r = playing(t);
@@ -463,9 +455,7 @@ mod tests {
         assert!(push(&mut r, 1, 3, false, ms(30)).is_empty());
         assert_eq!(r.tick(ms(400)), None);
         assert!(receive(&mut r, frame(2, 5, true, ms(500))).is_some());
-        assert!(push(&mut r, 2, 6, false, ms(500)).is_empty());
-        assert_eq!(r.recovered, None);
-        assert_eq!(r.key_decoded(2, 5), ready(2, 5));
+        assert_eq!(r.recovered, Some((Duration::from_millis(480), Some(Duration::from_millis(500)))));
         assert_eq!(push(&mut r, 2, 6, false, ms(520)), [6]);
         assert_eq!(r.lost, 1);
     }
@@ -490,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_whole_frame_repair_times_out_without_a_keyframe_retry_deadline() {
+    fn missing_whole_frame_repair_times_out_and_schedules_waiting_retry() {
         let t = Instant::now();
         let mut r = playing(t);
         let ra = r.resend_after();
@@ -500,7 +490,7 @@ mod tests {
         let expire = r.next_deadline(t + ra).unwrap();
         assert_eq!(r.tick(expire - Duration::from_nanos(1)), None);
         assert_eq!(r.tick(expire), need(2));
-        assert_eq!(r.next_deadline(expire), None);
+        assert_eq!(r.next_deadline(expire), Some(expire + WAIT_KEY_MIN));
         assert!(r.resends(expire).is_empty());
         assert_eq!(r.lost, 1);
     }

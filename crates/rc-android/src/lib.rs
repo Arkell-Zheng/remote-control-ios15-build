@@ -1188,19 +1188,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRequestKe
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeKeyDecoded(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    session_token: jlong,
-    epoch: jint,
-    frame: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.on_key_decoded(session_token as u64, epoch as u32, frame as u32);
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetWatchWindows(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

@@ -353,6 +353,7 @@ impl Node {
             resync: Mutex::default(),
             watching: Mutex::default(),
             applied_relays: tokio::sync::Mutex::new(super::relay::map_urls(&relays)),
+            primary_desktop_lock: Default::default(),
             fallback_wake: Notify::new(),
             #[cfg(win_mac_desktop)]
             vdisplay,

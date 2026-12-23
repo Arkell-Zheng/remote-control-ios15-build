@@ -225,11 +225,10 @@ struct State {
     sent_shard_bytes: u64,
     offered_frames: u64,
     sec: Second,
-    /// Layer 2 recovery state: latest requested epoch, highest acked epoch, in-flight recovery
-    /// IDR awaiting `KeyReady`, and abort handle for cancelling a stale `STREAM_KEYFRAME` send.
+    /// Layer 2 recovery state: latest requested epoch, whether a `STREAM_KEYFRAME` send is
+    /// still pending for it, and abort handle for cancelling a stale send task.
     recovery_epoch: u32,
-    recovery_acked_epoch: u32,
-    recovery_sent: Option<(u32, u32)>,
+    recovery_pending: bool,
     recovery_abort: Option<AbortHandle>,
     red_ctrl: crate::audio::red::RedLevelCtrl,
     started_at: Instant,
@@ -261,7 +260,7 @@ impl State {
             .map_or(native_bps, |u| native_bps.min(u))
             .clamp(floor, wire_cap);
         let in_startup = now.saturating_duration_since(self.started_at) < STARTUP_GRACE
-            || (self.recovery_epoch > 0 && self.recovery_acked_epoch == 0);
+            || self.recovery_pending;
         if in_startup && target < self.last_bw_bps && undersupplied_bps.is_none() {
             return;
         }
@@ -334,8 +333,7 @@ impl VideoTx {
                 offered_frames: 0,
                 sec: Second::default(),
                 recovery_epoch: 0,
-                recovery_acked_epoch: 0,
-                recovery_sent: None,
+                recovery_pending: false,
                 recovery_abort: None,
                 red_ctrl: crate::audio::red::RedLevelCtrl::new(),
                 started_at: now,
@@ -387,13 +385,13 @@ impl VideoTx {
         }
         if epoch > s.recovery_epoch {
             s.recovery_epoch = epoch;
-            s.recovery_sent = None;
+            s.recovery_pending = true;
             if let Some(abort) = s.recovery_abort.take() {
                 abort.abort();
             }
             self.want_key.store(true, Ordering::Release);
             true
-        } else if s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
+        } else if s.recovery_pending {
             self.want_key.store(true, Ordering::Release);
             true
         } else {
@@ -401,40 +399,14 @@ impl VideoTx {
         }
     }
 
-    /// Viewer decoded the recovery keyframe; dependent P-frames may resume.
-    pub fn on_key_ready(&self, epoch: u32, frame: u32) {
-        let mut s = self.st.lock().unwrap();
-        if let Some((sent_epoch, sent_frame)) = s.recovery_sent
-            && epoch == sent_epoch
-        {
-            s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
-            s.recovery_sent = None;
-            if let Some(abort) = s.recovery_abort.take() {
-                abort.abort();
-            }
-            s.ledger.settle_outstanding(Instant::now());
-            if frame != sent_frame {
-                self.want_key.store(true, Ordering::Release);
-            }
-        } else if s.recovery_sent.is_none() && epoch <= s.recovery_epoch {
-            s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
-        }
-    }
-
     fn queued_bytes(&self) -> usize {
         transport_queued(self.conn.datagram_send_buffer_space())
     }
 
-    /// True while a recovery keyframe is awaiting `KeyReady` or the latest datagram keyframe is still queued.
+    /// True while the latest datagram keyframe is still queued in the send buffer.
     pub fn key_frame_queued(&self) -> bool {
-        {
-            let s = self.st.lock().unwrap();
-            if s.recovery_sent.is_some() {
-                return true;
-            }
-            if s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
-                return false;
-            }
+        if self.st.lock().unwrap().recovery_pending {
+            return false;
         }
         let end = self.key_end.load(Ordering::Relaxed);
         if end == 0 {
@@ -456,13 +428,9 @@ impl VideoTx {
         let mut s = self.st.lock().unwrap();
         s.sec.queued_max = s.sec.queued_max.max(queued);
 
-        // Layer 2: hold dependent P-frames until the viewer confirms KeyReady.
-        if s.recovery_sent.is_some() {
-            return Plan::Skip;
-        }
         let chosen = s.effective_bps(now).min(u32::MAX as u64) as u32;
         // One recovery IDR is needed on STREAM_KEYFRAME for the active recovery epoch.
-        if s.recovery_epoch > s.recovery_acked_epoch {
+        if s.recovery_pending {
             if queued >= SEND_BUFFER / 4 {
                 s.sec.skipped += 1;
                 return Plan::Skip;
@@ -525,12 +493,12 @@ impl VideoTx {
         // Check if this keyframe answers a Layer 2 NeedKey epoch via STREAM_KEYFRAME.
         let recovery_target = {
             let mut s = self.st.lock().unwrap();
-            if is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
+            if is_key && s.recovery_pending {
                 let f = s.frame;
                 s.frame = s.frame.wrapping_add(1);
                 let epoch = s.recovery_epoch;
                 let wire_bytes = 1 + KeyframeStreamHeader::SIZE + payload_len;
-                s.recovery_sent = Some((epoch, f));
+                s.recovery_pending = false;
                 s.pending_grant = None;
                 s.ledger.charge_sent(now, wire_bytes);
                 s.last_tx_at = Some(now);
@@ -541,7 +509,7 @@ impl VideoTx {
                 s.sec.size_ratio.push(payload_len as f64 / budget.max(1) as f64);
                 self.wire_sent.fetch_add(wire_bytes as u64, Ordering::Relaxed);
                 Some((epoch, f))
-            } else if !is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
+            } else if !is_key && s.recovery_pending {
                 self.want_key.store(true, Ordering::Release);
                 return SubmitOutcome::Rejected;
             } else {
@@ -577,8 +545,8 @@ impl VideoTx {
                 }
                 if !ok {
                     let mut s = st.lock().unwrap();
-                    if s.recovery_sent == Some((epoch, f)) {
-                        s.recovery_sent = None;
+                    if s.recovery_epoch == epoch {
+                        s.recovery_pending = true;
                         s.recovery_abort = None;
                         want_key.store(true, Ordering::Release);
                     }
@@ -982,8 +950,7 @@ mod tests {
             offered_frames: 0,
             sec: Second::default(),
             recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
+            recovery_pending: false,
             recovery_abort: None,
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
@@ -1077,7 +1044,7 @@ mod tests {
         assert!(!tx.key_frame_queued());
         // Must work from an OS thread outside any Tokio runtime (the real 'capture' thread).
         let tx_cap = tx.clone();
-        let SubmitOutcome::Accepted(f1) = std::thread::spawn(move || {
+        let SubmitOutcome::Accepted(_) = std::thread::spawn(move || {
             tx_cap.submit(generation, hdr, &[1u8; 64], 1024, 0, 0)
         })
         .join()
@@ -1085,15 +1052,15 @@ mod tests {
         else {
             panic!("recovery keyframe should be accepted");
         };
-        assert!(matches!(tx.plan(), Plan::Skip));
-        tx.on_key_ready(1, f1);
+        assert!(!tx.st.lock().unwrap().recovery_pending);
+        assert!(matches!(tx.plan(), Plan::Encode { .. }));
         want_key.store(false, Ordering::Release);
 
         // Subsequent normal keyframe must go via datagram path, not re-enter recovery mode.
         let SubmitOutcome::Accepted(_) = tx.submit(generation, hdr, &[2u8; 64], 1024, 0, 0) else {
             panic!("normal keyframe should be accepted");
         };
-        assert!(tx.st.lock().unwrap().recovery_sent.is_none());
+        assert!(!tx.st.lock().unwrap().recovery_pending);
         assert!(matches!(tx.plan(), Plan::Encode { .. }));
         tx.conn.close(0u32.into(), b"done");
         client.close().await;
@@ -1165,8 +1132,7 @@ mod tests {
             offered_frames: 0,
             sec: Second::default(),
             recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
+            recovery_pending: false,
             recovery_abort: None,
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
@@ -1200,8 +1166,7 @@ mod tests {
             offered_frames: 0,
             sec: Second::default(),
             recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
+            recovery_pending: false,
             recovery_abort: None,
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,
@@ -1228,8 +1193,7 @@ mod tests {
             offered_frames: 0,
             sec: Second::default(),
             recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
+            recovery_pending: false,
             recovery_abort: None,
             red_ctrl: crate::audio::red::RedLevelCtrl::new(),
             started_at: t0,

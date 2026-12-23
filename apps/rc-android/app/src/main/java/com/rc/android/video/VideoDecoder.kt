@@ -107,7 +107,6 @@ class VideoDecoder(
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
     private val onHevcInitFailed: (Long) -> Unit = {},
-    private val onKeyDecoded: (Long, Int, Int) -> Unit = { _, _, _ -> },
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder")
@@ -138,9 +137,6 @@ class VideoDecoder(
     private val outputThread = Thread({ runOutputLoop() }, "rc-video-out").apply {
         isDaemon = true
     }
-
-    private data class PendingKeyFrame(val ptsUs: Long, val epoch: Int, val frame: Int)
-    private val pendingKeyFrames = ArrayDeque<PendingKeyFrame>(8)
 
     private var codec: MediaCodec? = null
     @Volatile private var activeSurface: Surface? = null
@@ -270,14 +266,6 @@ class VideoDecoder(
     private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long, epoch: Int = 0, frame: Int = 0) {
         if (key && waitingForKeyframe && retry != null) {
             recoveryPtsUs.set(framePtsUs)
-        }
-        if (key && epoch != 0) {
-            outputLock.withLock {
-                if (pendingKeyFrames.size >= 8) {
-                    pendingKeyFrames.removeFirst()
-                }
-                pendingKeyFrames.addLast(PendingKeyFrame(framePtsUs, epoch, frame))
-            }
         }
         waitingForKeyframe = false
     }
@@ -876,7 +864,6 @@ class VideoDecoder(
         outputLock.withLock {
             outputCodec = null
             inFlightFrames = 0
-            pendingKeyFrames.clear()
             outputCond.signalAll()
             while (outputInCall) {
                 try {
@@ -1016,18 +1003,6 @@ class VideoDecoder(
                     }
                     c.releaseOutputBuffer(outIdx, true)
                     inputsWithoutOutput.set(0)
-                    val decodedKey = outputLock.withLock {
-                        var matched: PendingKeyFrame? = null
-                        while (pendingKeyFrames.isNotEmpty() &&
-                            pendingKeyFrames.first().ptsUs <= outBufferInfo.presentationTimeUs
-                        ) {
-                            matched = pendingKeyFrames.removeFirst()
-                        }
-                        matched
-                    }
-                    if (decodedKey != null) {
-                        onKeyDecoded(token, decodedKey.epoch, decodedKey.frame)
-                    }
                     val gen = recoveryGen.get()
                     val targetPts = recoveryPtsUs.get()
                     if (gen != clearedRecoveryGen &&

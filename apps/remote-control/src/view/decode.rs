@@ -278,9 +278,6 @@ fn decode_batch(
         match r {
             Ok(Some(pic)) => {
                 state.note_decode_ok();
-                if f.header.key {
-                    send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
-                }
                 crate::trace::mark(f.frame, "decoded", None);
                 let mut rs = sh.render.lock().unwrap();
                 rs.decoded += 1;
