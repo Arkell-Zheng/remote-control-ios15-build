@@ -173,7 +173,7 @@ struct EasyTierSettingsSection: View {
         } else {
             feedback = Feedback(
                 ok: false,
-                message: model.tr("请填写房间名称、密码和至少一个有效节点（tcp:// 或 udp://）", "Enter a room name, password, and at least one valid tcp:// or udp:// node")
+                message: model.tr("请填写房间名称、密码和至少一个有效节点（tcp/udp/ws/wss/wg/quic://host:port）", "Enter a room name, password, and at least one valid node (tcp/udp/ws/wss/wg/quic://host:port)")
             )
         }
     }
@@ -283,7 +283,7 @@ private struct EasyTierNodesSheet: View {
     private func addCustomPeer() {
         let trimmed = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard EasyTierRoomCodec.isValidPeerURL(trimmed) else {
-            errorText = model.tr("节点地址格式无效，请输入 tcp://host:port 或 udp://host:port", "Invalid node URL. Use tcp://host:port or udp://host:port.")
+            errorText = model.tr("节点地址格式无效，支持 tcp/udp/ws/wss/wg/quic://host:port", "Invalid node URL. Use tcp/udp/ws/wss/wg/quic://host:port.")
             return
         }
         if !peers.contains(trimmed) {

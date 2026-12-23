@@ -65,18 +65,43 @@ enum EasyTierRoomCodec {
     static func isValidPeerURL(_ raw: String) -> Bool {
         let peer = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard peer == raw, !peer.isEmpty else { return false }
+        guard !peer.contains(where: \.isWhitespace) else { return false }
         guard let schemeRange = peer.range(of: "://") else { return false }
         let scheme = String(peer[..<schemeRange.lowerBound])
-        guard scheme == "tcp" || scheme == "udp" else { return false }
-        let addr = String(peer[schemeRange.upperBound...])
-        if addr.contains(where: { $0 == "/" || $0 == "?" || $0 == "#" || $0 == "@" || $0.isWhitespace }) {
+        let allowPath: Bool
+        switch scheme {
+        case "tcp", "udp", "wg", "quic": allowPath = false
+        case "ws", "wss": allowPath = true
+        default: return false
+        }
+        let rest = peer[schemeRange.upperBound...]
+        if rest.contains(where: { $0 == "?" || $0 == "#" || $0 == "@" }) {
             return false
         }
-        guard let colon = addr.lastIndex(of: ":") else { return false }
-        let host = addr[..<colon]
-        let portStr = addr[addr.index(after: colon)...]
-        guard !host.isEmpty, let port = UInt16(portStr), port != 0 else { return false }
-        return true
+        let authority: Substring
+        if let slash = rest.firstIndex(of: "/") {
+            guard allowPath else { return false }
+            authority = rest[..<slash]
+        } else {
+            authority = rest
+        }
+        guard let colon = authority.lastIndex(of: ":") else { return false }
+        let host = authority[..<colon]
+        let portStr = authority[authority.index(after: colon)...]
+        guard !host.isEmpty,
+              !portStr.isEmpty,
+              portStr.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+              let port = UInt16(portStr),
+              port != 0 else {
+            return false
+        }
+        if host.hasPrefix("[") {
+            guard host.hasSuffix("]") else { return false }
+            let inner = String(host.dropFirst().dropLast())
+            var addr = in6_addr()
+            return inner.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+        }
+        return !host.contains(where: { $0 == ":" || $0 == "[" || $0 == "]" })
     }
 
     /// Trims and deduplicates peer URLs while preserving order.

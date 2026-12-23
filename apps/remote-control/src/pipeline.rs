@@ -2086,14 +2086,14 @@ fn stream(
                 due = Some(pace.next(due, Instant::now()));
                 continue;
             };
+            let rate = chosen.min(enc_max_bps);
             if enc.rekeys_on_rate_change && !quirks.rekeys {
                 quirks.rekeys = true;
                 quirks.remember_rate(rate_adapter, &enc);
                 last_change = Instant::now();
             } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-                && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
+                && should_change(enc.bitrate, rate, last_change.elapsed(), expensive)
             {
-                let rate = chosen.min(enc_max_bps);
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.

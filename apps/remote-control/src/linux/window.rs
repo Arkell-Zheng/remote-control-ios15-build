@@ -475,7 +475,7 @@ pub fn submit_unlock_password(mut secret: String) {
         }) {
             Ok(()) => true,
             Err(err) => {
-                if let Msg::Unlock { mut secret, .. } = err.0 {
+                if let Msg::Unlock { mut secret, .. } = err.0.msg {
                     wipe_string(&mut secret);
                 }
                 false

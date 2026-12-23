@@ -30,7 +30,7 @@ use crate::{
 const CMD_CONFIG: u8 = 1;
 const CMD_STOP: u8 = 2;
 const CMD_RED_LEVEL: u8 = 3;
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 const CMD_CAPTURE_ENABLED: u8 = 4;
 const EVT_HOST_AUDIO_STATE: u8 = 0xFE;
 
@@ -83,7 +83,7 @@ pub fn serve() -> Result<()> {
                             shared.red_level.store(cmd[1].min(2), Ordering::Relaxed);
                             shared.notify();
                         }
-                        #[cfg(windows)]
+                        #[cfg(win_mac_desktop)]
                         CMD_CAPTURE_ENABLED => {
                             shared.enabled.store(cmd[1] != 0, Ordering::Release);
                             shared.notify();
@@ -159,7 +159,7 @@ impl AgentConfig {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn set_paused(&mut self, paused: bool, state: &CaptureState) {
         self.paused = paused;
         if self.cfg.enabled {
@@ -234,7 +234,7 @@ impl AudioControl {
                 sender.red_enc.reset();
             }
         }
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         self.agent.lock().unwrap().set_paused(paused, &self.state);
     }
 

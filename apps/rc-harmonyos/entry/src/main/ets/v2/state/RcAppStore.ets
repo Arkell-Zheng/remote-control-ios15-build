@@ -159,28 +159,57 @@ function newTransferIdHex(): string {
 }
 
 function isValidEasyTierPeer(peer: string): boolean {
+  if (/\s/.test(peer)) {
+    return false;
+  }
   const sepIdx: number = peer.indexOf('://');
   if (sepIdx <= 0) {
     return false;
   }
   const scheme: string = peer.slice(0, sepIdx);
-  if (scheme !== 'tcp' && scheme !== 'udp') {
+  let allowPath: boolean = false;
+  if (scheme === 'tcp' || scheme === 'udp' || scheme === 'wg' || scheme === 'quic') {
+    allowPath = false;
+  } else if (scheme === 'ws' || scheme === 'wss') {
+    allowPath = true;
+  } else {
     return false;
   }
-  const addr: string = peer.slice(sepIdx + 3);
-  if (addr.length === 0 || /[/?#@\s]/.test(addr)) {
+  const rest: string = peer.slice(sepIdx + 3);
+  if (rest.length === 0 || /[?#@]/.test(rest)) {
     return false;
   }
-  const colonIdx: number = addr.lastIndexOf(':');
-  if (colonIdx <= 0 || colonIdx === addr.length - 1) {
+  const slashIdx: number = rest.indexOf('/');
+  let authority: string;
+  if (slashIdx >= 0) {
+    if (!allowPath) {
+      return false;
+    }
+    authority = rest.slice(0, slashIdx);
+  } else {
+    authority = rest;
+  }
+  const colonIdx: number = authority.lastIndexOf(':');
+  if (colonIdx <= 0 || colonIdx === authority.length - 1) {
     return false;
   }
-  const portStr: string = addr.slice(colonIdx + 1);
+  const host: string = authority.slice(0, colonIdx);
+  const portStr: string = authority.slice(colonIdx + 1);
   if (!EASYTIER_PORT_RE.test(portStr)) {
     return false;
   }
   const port: number = Number(portStr);
-  return port >= 1 && port <= 65535;
+  if (port < 1 || port > 65535) {
+    return false;
+  }
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']')) {
+      return false;
+    }
+    const inner: string = host.slice(1, host.length - 1);
+    return inner.length > 0 && inner.indexOf(':') >= 0 && /^[0-9a-fA-F:.]+$/.test(inner);
+  }
+  return !/[:\[\]]/.test(host);
 }
 
 function areValidEasyTierPeers(peers: ReadonlyArray<string>): boolean {

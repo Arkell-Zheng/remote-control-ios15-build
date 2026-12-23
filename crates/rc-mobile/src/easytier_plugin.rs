@@ -49,7 +49,7 @@ pub fn is_valid_peer_url(peer: &str) -> bool {
         let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
             return false;
         };
-        !inner.is_empty() && !inner.contains(['[', ']'])
+        inner.parse::<std::net::Ipv6Addr>().is_ok()
     } else {
         !host.contains([':', '[', ']'])
     }

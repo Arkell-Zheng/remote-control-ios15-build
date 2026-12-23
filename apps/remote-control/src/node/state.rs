@@ -454,9 +454,6 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                     p.last_lan_upgrade = Some(Instant::now());
                 }
                 let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
-                if !was_seen || addr_changed || kick {
-                    changed = true;
-                }
                 if addr_changed && !online {
                     p.redial = p.redial.wrapping_add(1);
                 }
