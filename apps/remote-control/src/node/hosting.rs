@@ -1446,6 +1446,23 @@ fn check_update_handoff(update: &tokio::sync::Semaphore) -> Result<(), u32> {
     if update.is_closed() { Err(net::CLOSE_HANDOFF) } else { Ok(()) }
 }
 
+#[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
+fn should_probe_mac_screensaver(
+    access: Access,
+    auto_accept: bool,
+    lock_control: bool,
+    wake_on_connect: bool,
+    locked: bool,
+    can_post: bool,
+) -> bool {
+    matches!(access, Access::Desktop)
+        && auto_accept
+        && !lock_control
+        && wake_on_connect
+        && locked
+        && can_post
+}
+
 #[cfg(all(test, win_mac_desktop))]
 #[test]
 fn only_committed_update_hands_off_new_sessions() {
@@ -1456,6 +1473,20 @@ fn only_committed_update_hands_off_new_sessions() {
     assert_eq!(check_update_handoff(&update), Err(net::CLOSE_HANDOFF));
     drop(permit);
     assert_eq!(check_update_handoff(&update), Err(net::CLOSE_HANDOFF));
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+fn mac_screensaver_probe_requires_trusted_desktop_locked_with_wake() {
+    assert!(should_probe_mac_screensaver(Access::Desktop, true, false, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Shell, true, false, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Command, true, false, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::AdminWrite, true, false, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Desktop, false, false, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Desktop, true, true, true, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Desktop, true, false, false, true, true));
+    assert!(!should_probe_mac_screensaver(Access::Desktop, true, false, true, false, true));
+    assert!(!should_probe_mac_screensaver(Access::Desktop, true, false, true, true, false));
 }
 
 /// What admission settled under the node lock.
@@ -1490,6 +1521,29 @@ async fn admit_inner(
     let prompt;
     let desktop_shown;
     let _admission = ADMISSION.lock().await;
+    // On macOS, a passwordless screensaver sets CGSSessionScreenIsLocked=1.
+    // For a trusted auto-accept desktop peer when lock_control is off, probe once
+    // with a display wake + Shift tap so passwordless screensavers dismiss before check_access.
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    if conn.close_reason().is_none() && !sh.pending_update.is_closed() {
+        let (auto_accept, lock_control) = {
+            let st = sh.st.lock().unwrap();
+            (
+                device != sh.me && st.store.get(&device).is_some_and(|d| d.auto_accept),
+                st.settings.lock_control,
+            )
+        };
+        if should_probe_mac_screensaver(
+            access,
+            auto_accept,
+            lock_control,
+            crate::power::wake_on_connect(),
+            desktop::lock_state() == desktop::LockState::Locked,
+            crate::macsys::can_post_events(),
+        ) {
+            let _ = tokio::task::spawn_blocking(crate::mac_unlock::dismiss_passwordless_screensaver).await;
+        }
+    }
     // The node lock's scope ends before a takeover handoff awaits below.
     let admitted = 'locked: {
         desktop_shown = unlock_check(sh, access).await;

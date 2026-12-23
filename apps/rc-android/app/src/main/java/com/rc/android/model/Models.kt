@@ -280,6 +280,12 @@ const val HINT_MAC_PERMISSION = 5
 const val HINT_ELEVATED = 6
 const val MAX_VIRTUAL_DISPLAYS = 4
 
+fun isBlockingHint(hintCode: Int, hasFirstFrame: Boolean): Boolean = when (hintCode) {
+    0, HINT_ELEVATED -> false
+    HINT_LOCKED -> !hasFirstFrame
+    else -> true
+}
+
 @Immutable
 data class MonitorInfo(
     val index: Int,

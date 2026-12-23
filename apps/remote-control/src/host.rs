@@ -1585,11 +1585,16 @@ async fn watch_hint(
         tick.tick().await;
         let no_display = sh.no_display.load(Ordering::Relaxed);
         let Ok((hint, locked)) = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            let mac_lock = crate::desktop::lock_state();
             let hint = if crate::desktop::active_rdp_session() {
                 HINT_RDP
             } else if no_display {
                 HINT_NO_DISPLAY
             } else {
+                #[cfg(target_os = "macos")]
+                let secure = crate::desktop::secure_screen_hint_for(mac_lock);
+                #[cfg(not(target_os = "macos"))]
                 let secure = crate::desktop::secure_screen_hint();
                 if secure != HINT_NONE {
                     secure
@@ -1608,7 +1613,7 @@ async fn watch_hint(
             #[cfg(windows)]
             let locked = Some(crate::desktop::lock_screen_shown());
             #[cfg(target_os = "macos")]
-            let locked = match crate::desktop::lock_state() {
+            let locked = match mac_lock {
                 crate::desktop::LockState::Locked => Some(true),
                 crate::desktop::LockState::Unlocked => Some(false),
                 crate::desktop::LockState::Unknown => None,

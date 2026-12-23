@@ -34,9 +34,13 @@ pub fn active_rdp_session() -> bool {
 
 /// `HINT_LOCKED` while the Mac shows its lock screen.
 pub fn secure_screen_hint() -> u8 {
+    secure_screen_hint_for(lock_state())
+}
+
+pub fn secure_screen_hint_for(state: LockState) -> u8 {
     if !crate::macsys::can_capture_screen() {
         crate::proto::HINT_MAC_PERMISSION
-    } else if screen_locked() {
+    } else if state == LockState::Locked {
         crate::proto::HINT_LOCKED
     } else {
         crate::proto::HINT_NONE

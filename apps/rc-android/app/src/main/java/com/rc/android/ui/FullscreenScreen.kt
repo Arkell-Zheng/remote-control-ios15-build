@@ -58,9 +58,12 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -1677,8 +1680,9 @@ fun FullscreenScreen(
         0f
     }
 
-    var lockOverlayDismissed by remember(state.remoteLocked, state.activeDevice?.id) { mutableStateOf(false) }
-    val lockOverlayVisible = state.remoteLocked && state.remoteCanUnlock && state.hintCode == HINT_LOCKED && !lockOverlayDismissed
+    var unlockDialogOpen by remember(state.remoteLocked, state.activeDevice?.id) { mutableStateOf(false) }
+    val lockOverlayVisible = state.remoteLocked && state.remoteCanUnlock &&
+        ((state.hintCode == HINT_LOCKED && !state.hasFirstFrame) || unlockDialogOpen)
     val mouseToRemote = state.hintCode != HINT_NO_DISPLAY &&
         state.hintCode != HINT_RDP &&
         state.hintCode != HINT_MAC_PERMISSION &&
@@ -2004,14 +2008,16 @@ fun FullscreenScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) { Text(submitLabel) }
                             }
-                            TextButton(
-                                onClick = { lockOverlayDismissed = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    text = if (en) "Dismiss (control screen directly)" else "关闭（直接操作画面）",
-                                    color = Color(0xFFB8C0CC),
-                                )
+                            if (unlockDialogOpen) {
+                                TextButton(
+                                    onClick = { unlockDialogOpen = false },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = if (en) "Cancel" else "取消",
+                                        color = Color(0xFFB8C0CC),
+                                    )
+                                }
                             }
                         }
                     }
@@ -2166,9 +2172,15 @@ fun FullscreenScreen(
             }
         }
 
-        // Non-blocking elevated-window warning pill (pointer-passthrough; video & input stay active)
+        // Non-blocking lock/screensaver or elevated-window pill (video & input stay active)
+        val showLockedPill = state.hintCode == HINT_LOCKED && state.hasFirstFrame && !lockOverlayVisible
+        val showElevatedPill = state.hintCode == HINT_ELEVATED && state.hintMessage.isNotBlank()
+        var lastLockedPill by remember { mutableStateOf(false) }
+        if (showLockedPill || showElevatedPill) {
+            lastLockedPill = showLockedPill
+        }
         AnimatedVisibility(
-            visible = state.hintCode == HINT_ELEVATED && state.hintMessage.isNotBlank() && !kbmEditing && !gamepadEditing && !menuExpanded && !inputBarOpen,
+            visible = (showLockedPill || showElevatedPill) && !kbmEditing && !gamepadEditing && !menuExpanded && !inputBarOpen,
             enter = fadeIn(tween(160)),
             exit = fadeOut(tween(130)),
             modifier = Modifier
@@ -2176,22 +2188,74 @@ fun FullscreenScreen(
                 .padding(popoverTopPadding)
                 .padding(horizontal = 16.dp),
         ) {
-            Box(
+            val canUnlockAction = lastLockedPill && state.remoteLocked && state.remoteCanUnlock
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .widthIn(max = 460.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0xD91A1610))
                     .border(0.75.dp, Color(0x80FFC865), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(
+                        start = if (lastLockedPill) 12.dp else 14.dp,
+                        end = if (canUnlockAction) 6.dp else if (lastLockedPill) 12.dp else 14.dp,
+                        top = if (canUnlockAction) 5.dp else 7.dp,
+                        bottom = if (canUnlockAction) 5.dp else 7.dp,
+                    ),
             ) {
-                Text(
-                    text = state.hintMessage,
-                    color = Color(0xFFFFD480),
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                )
+                if (lastLockedPill) {
+                    val en = state.appLanguage == com.rc.android.model.AppLanguage.En
+                    val useSavedUnlock = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true &&
+                        state.unlockError.isNullOrBlank()
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = Color(0xFFFFD480),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (en) "Locked or screensaver" else "已锁屏或正在屏保",
+                        color = Color(0xFFFFD480),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    if (canUnlockAction) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFFFD480))
+                                .clickable(enabled = !state.unlockBusy) {
+                                    if (useSavedUnlock) onUnlockNow() else unlockDialogOpen = true
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (useSavedUnlock) {
+                                    if (en) "Unlock" else "解锁电脑"
+                                } else {
+                                    if (en) "Password" else "输入密码"
+                                },
+                                color = Color(0xFF1A1610),
+                                fontSize = 12.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = state.hintMessage,
+                        color = Color(0xFFFFD480),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
 
@@ -2320,11 +2384,11 @@ fun FullscreenScreen(
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                 onUnlockNow = {
                     val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
-                    if (hasSaved) {
+                    if (hasSaved && state.unlockError.isNullOrBlank()) {
                         onUnlockNow()
                     } else {
                         onMenuExpandedChange(false)
-                        lockOverlayDismissed = false
+                        unlockDialogOpen = true
                     }
                 },
                 onSendCtrlAltDel = if (state.hostMac) {

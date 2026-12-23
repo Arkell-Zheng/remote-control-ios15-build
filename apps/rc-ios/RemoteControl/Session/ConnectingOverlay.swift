@@ -141,9 +141,6 @@ struct ConnectingOverlay: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                Button(model.tr("直接操作画面", "Control Screen"), action: model.dismissLockOverlay)
-                    .buttonStyle(.bordered)
-                    .tint(.primary)
                 Button("返回桌面预览", action: returnToHub)
                     .buttonStyle(.bordered)
                     .tint(.primary)
@@ -169,7 +166,7 @@ struct ConnectingOverlay: View {
         case .connected:
             switch model.hintCode {
             case AppModel.rdpHintCode: return "远程桌面 (RDP) 占用中"
-            case AppModel.lockedHintCode: return "电脑已锁屏或进入屏保"
+            case AppModel.lockedHintCode: return model.tr("已锁屏或正在屏保", "Locked or screensaver")
             case AppModel.uacHintCode: return "等待电脑端权限确认"
             case 0, AppModel.elevatedHintCode: return "正在接收画面…"
             default: return "画面暂时不可用"

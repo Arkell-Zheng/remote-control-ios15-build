@@ -233,6 +233,27 @@ pub fn try_unlock(peer_id: &str, secret: String, auto: bool, allowed: bool) -> (
     (false, UNLOCK_STILL_LOCKED)
 }
 
+/// Wakes a sleeping display and sends a harmless Shift tap to dismiss a passwordless
+/// screensaver (or screensaver within lock grace period). Returns `true` if the session
+/// transitions to `LockState::Unlocked` within ~500ms; real password locks stay `Locked`.
+pub fn dismiss_passwordless_screensaver() -> bool {
+    if crate::desktop::lock_state() != crate::desktop::LockState::Locked
+        || !crate::macsys::can_post_events()
+    {
+        return false;
+    }
+    crate::power::wake_display_now(Duration::from_secs(5));
+    macos_hid::tap_shift();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if crate::desktop::lock_state() == crate::desktop::LockState::Unlocked {
+            return true;
+        }
+    }
+    false
+}
+
 mod macos_hid {
     use std::{
         ffi::c_void,
@@ -311,7 +332,7 @@ mod macos_hid {
         }
     }
 
-    pub(super) fn type_unlock_sequence(password: &str) {
+    fn new_source() -> SourceGuard {
         let src = SourceGuard(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) });
         if !src.0.is_null() {
             unsafe {
@@ -319,6 +340,16 @@ mod macos_hid {
                 CGEventSourceSetUserData(src.0, crate::privacy::INJECTED_MARK);
             }
         }
+        src
+    }
+
+    pub(super) fn tap_shift() {
+        let src = new_source();
+        tap_modifier(src.0, KEY_SHIFT, FLAG_SHIFT_LEFT);
+    }
+
+    pub(super) fn type_unlock_sequence(password: &str) {
+        let src = new_source();
 
         // Wake screensaver or focus password field with a real Shift FlagsChanged transition.
         // Avoid Escape: it can re-sleep the display on an empty password field.

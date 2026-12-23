@@ -101,7 +101,7 @@ struct SessionView: View {
                 }
 
                 if !screen.capturingMouse {
-                    elevatedHintPill
+                    hintBannerPill(interactive: true)
                 }
 
                 if let req = model.incomingRememberRequest {
@@ -120,15 +120,15 @@ struct SessionView: View {
             .padding(.horizontal, Theme.Spacing.m)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
-            .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
+            .animation(Theme.Motion.fade, value: model.hintCode)
             .onPreferenceChange(TopControlsBottomKey.self) { topControlsBottom = $0 }
 
             if screen.capturingMouse {
-                elevatedHintPill
+                hintBannerPill(interactive: false)
                     .padding(.top, 60)
                     .padding(.horizontal, Theme.Spacing.m)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
+                    .animation(Theme.Motion.fade, value: model.hintCode)
             }
 
             if isStreaming && !screen.capturingMouse {
@@ -188,23 +188,56 @@ struct SessionView: View {
         }
     }
 
+    private var amberPillBackground: some View {
+        Capsule()
+            .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
+            )
+    }
+
     @ViewBuilder
-    private var elevatedHintPill: some View {
-        if model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty && isStreaming {
+    private func hintBannerPill(interactive: Bool) -> some View {
+        if isStreaming && model.hintCode == AppModel.lockedHintCode {
+            let showUnlock = interactive && model.remoteLocked && model.remoteCanUnlock && model.hasActiveUnlockCredential
+            HStack {
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .font(.caption.weight(.semibold))
+                    Text(model.tr("已锁屏或正在屏保", "Locked or screensaver"))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if showUnlock {
+                        Button(action: model.triggerManualUnlock) {
+                            Text(model.tr("解锁电脑", "Unlock Computer"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(red: 0.10, green: 0.09, blue: 0.06))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color(red: 1.0, green: 0.83, blue: 0.50), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
+                .padding(.leading, 12)
+                .padding(.trailing, showUnlock ? 6 : 12)
+                .padding(.vertical, showUnlock ? 5 : 7)
+                .background(amberPillBackground)
+                .allowsHitTesting(showUnlock)
+                Spacer(minLength: 0)
+            }
+            .transition(.opacity)
+        } else if isStreaming && model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty {
             Text(model.hintMessage)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(
-                    Capsule()
-                        .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
-                        )
-                )
+                .background(amberPillBackground)
                 .frame(maxWidth: .infinity)
                 .allowsHitTesting(false)
                 .transition(.opacity)
