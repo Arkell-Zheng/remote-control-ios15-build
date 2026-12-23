@@ -73,7 +73,8 @@ use windows::{
             Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{
                 CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-                GetClientRect, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HTCAPTION, HTCLIENT,
+                GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+                HTCAPTION, HTCLIENT,
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
@@ -1722,9 +1723,17 @@ impl<A: LobbyApp> ActiveHost<A> {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
+    fn should_animate_bg(&self, bg: &BgAmbient) -> bool {
+        bg.animate
+            && self.window_focused
+            && self.is_window_drawable()
+            && !self.renderer.gpu.present_occluded
+            && unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
     fn advance_bg_time(&mut self, bg: &BgAmbient) {
         let now = Instant::now();
-        if bg.animate && self.window_focused && self.is_window_drawable() {
+        if self.should_animate_bg(bg) {
             let dt = now.saturating_duration_since(self.bg_last_step).as_secs_f32().min(0.1);
             self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
         }
@@ -1732,7 +1741,7 @@ impl<A: LobbyApp> ActiveHost<A> {
     }
 
     fn update_bg_schedule(&mut self, bg: &BgAmbient) {
-        if bg.animate && self.window_focused && self.is_window_drawable() {
+        if self.should_animate_bg(bg) {
             self.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
         } else {
             self.next_bg_tick = None;
@@ -1938,7 +1947,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             skip_next_redraw: false,
-            window_focused: true,
+            window_focused: unsafe { GetForegroundWindow() == hwnd },
             bg_time: 0.0,
             bg_last_step: Instant::now(),
             next_bg_tick: None,
@@ -1974,7 +1983,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             return;
         };
         match event {
-            UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
+            UserEvent::RequestRepaint { when } => {
+                host.schedule_repaint(when);
+            }
         }
     }
 
@@ -2066,7 +2077,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             && bg_when <= now
         {
             let bg = host.app.bg_ambient();
-            if bg.animate && host.window_focused && host.is_window_drawable() && host.renderer.has_cached_frame {
+            if host.should_animate_bg(&bg) && host.renderer.has_cached_frame {
                 host.advance_bg_time(&bg);
                 match host.renderer.paint_bg_only(&bg, host.bg_time) {
                     Ok(outcome) => host.handle_present_outcome(outcome),
@@ -2078,7 +2089,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                         host.retry_missing_target();
                     }
                 }
-                host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
+                host.update_bg_schedule(&bg);
             } else {
                 host.next_bg_tick = None;
             }

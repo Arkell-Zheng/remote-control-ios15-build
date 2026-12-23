@@ -20,7 +20,7 @@ use iroh::{
 use tokio::sync::mpsc;
 
 use crate::{
-    audio::agent::AudioHost,
+    audio::agent::{AudioControl, AudioHost},
     clipsync::ClipSync,
     cursor,
     encode::EncOptions,
@@ -1218,15 +1218,14 @@ async fn stream(
             }
         });
     }
-    let audio_paused = Arc::new(AtomicBool::new(false));
     let audio_host = (shared_services && !read_only).then(|| AudioHost::start(
         conn.clone(),
         tokio::runtime::Handle::current(),
-        audio_paused.clone(),
         tx.audio_red_level(),
         wtx.clone(),
     ));
-    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
+    let audio = audio_host.as_ref().map(|host| &host.control);
+    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio.cloned(), sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
         &tx,
@@ -1235,7 +1234,7 @@ async fn stream(
         &wtx,
         &sampled,
         clip.as_deref(),
-        audio_host.as_ref(),
+        audio.map(Arc::as_ref),
         shared_services,
         vdisplay.as_ref(),
         &privacy,
@@ -1365,16 +1364,19 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             }
         }
 
-        // Capture real live window thumbnails only in WIN_WATCH_FULL mode, on first sight,
-        // list change, immediate resume to Hub, or every 2nd cycle (~2.5 s).
+        // Capture real live window thumbnails only in WIN_WATCH_FULL mode.
+        // Full 24-window refresh runs on Hub resume, list change, or every 10th cycle (~12 s);
+        // intermediate 2nd cycles (~2.4 s) only refresh the topmost active window and unseen windows.
         // Skip while in single-window mode or when viewer paused window watching (e.g. Fullscreen).
         let in_focused_stream = sh.target_window.load(Ordering::Relaxed) != 0;
+        let full_refresh = resumed_full || list_changed || cycle % 10 == 0;
         if mode >= crate::proto::WIN_WATCH_FULL
             && !in_focused_stream
-            && (resumed_full || list_changed || cycle % 2 == 0)
+            && (full_refresh || cycle % 2 == 0)
         {
             let live_hwnds: HashSet<u64> = list.iter().map(|w| w.hwnd).collect();
             thumb_hashes.retain(|h, _| live_hwnds.contains(h));
+            let active_hwnd = list.iter().find(|w| !w.minimized).map(|w| w.hwnd);
             for win in list.iter().take(24) {
                 if sh.stop.load(Ordering::Relaxed)
                     || sh.target_window.load(Ordering::Relaxed) != 0
@@ -1384,6 +1386,9 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
                     break;
                 }
                 if win.minimized {
+                    continue;
+                }
+                if !full_refresh && Some(win.hwnd) != active_hwnd && thumb_hashes.contains_key(&win.hwnd) {
                     continue;
                 }
                 if let Some(png) = crate::winlist::capture_window_thumb_png(win.hwnd) {
@@ -1417,7 +1422,7 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 async fn watch_path(
     conn: Connection,
     tx: Arc<VideoTx>,
-    audio_paused: Arc<AtomicBool>,
+    audio: Option<Arc<AudioControl>>,
     sh: Arc<PipeShared>,
     wtx: mpsc::UnboundedSender<Msg>,
 ) {
@@ -1460,7 +1465,7 @@ async fn watch_path(
             sh.set_paused(&tx, want);
             #[cfg(windows)]
             tx.paused.store(want, Ordering::Relaxed);
-            audio_paused.store(want, Ordering::Relaxed);
+            if let Some(audio) = &audio { audio.set_paused(want); }
             if !want {
                 sh.want_key.store(true, Ordering::Relaxed);
             }
@@ -2163,7 +2168,7 @@ async fn control_loop(
     wtx: &mpsc::UnboundedSender<Msg>,
     sampled: &mpsc::UnboundedSender<(u64, Option<u64>, Msg)>,
     clip: Option<&ClipSync>,
-    audio_host: Option<&AudioHost>,
+    audio_host: Option<&AudioControl>,
     shared_services: bool,
     vdisplay: Option<&VirtualDisplayManager>,
     privacy: &crate::privacy::PrivacyController,

@@ -575,6 +575,9 @@ async fn stream(
     let pause = tx.clone();
     let (frame_tx, recycle) = CaptureSink::new(frame_tx, move || pause.is_paused());
     let capture_key = key.clone();
+    let retry = Arc::new(AtomicBool::new(false));
+    let capture_retry = retry.clone();
+    let mut capture_settings = updates.clone();
     let capture = tokio::task::spawn_blocking(move || match access.display {
         #[cfg(not(feature = "wayland-host"))]
         Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
@@ -603,6 +606,11 @@ async fn stream(
             report,
             cursor_tx,
             capture_fps,
+            move || {
+                let retry = capture_retry.swap(false, Ordering::AcqRel);
+                let changed = capture_settings.borrow_and_update().has_changed();
+                retry || changed || capture_key.load(Ordering::Acquire)
+            },
         ),
     });
     let encoder = media::Video {
@@ -615,7 +623,7 @@ async fn stream(
         output: lease.output.clone(),
         response,
     };
-    let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates, recycle));
+    let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates, recycle, &retry));
     tokio::select! {
         biased;
         _ = conn.closed() => Ok(()),
