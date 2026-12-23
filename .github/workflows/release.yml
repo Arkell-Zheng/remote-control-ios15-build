@@ -1109,7 +1109,7 @@ jobs:
             fi
             if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
-              echo '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v<版本>-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。'
+              echo '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v${{ needs.plan.outputs.version }}-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。'
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"

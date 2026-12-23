@@ -1,6 +1,6 @@
 {
   "modelVersion": "5.0.0",
-  "version": "0.5.1",
+  "version": "1.5.0",
   "description": "Remote Control for HarmonyOS NEXT",
   "dependencies": {},
   "devDependencies": {}

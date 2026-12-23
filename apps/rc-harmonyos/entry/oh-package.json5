@@ -1,6 +1,6 @@
 {
   "name": "entry",
-  "version": "0.5.1",
+  "version": "1.5.0",
   "description": "Remote Control mobile client",
   "license": "AGPL-3.0-only",
   "dependencies": {
