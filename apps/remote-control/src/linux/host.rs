@@ -590,8 +590,10 @@ async fn run_media(
         let stopped = lease.stopped.clone();
         let clip_ready = ready.clone();
         let capture_fps = target_fps.clone();
-        #[cfg(feature = "wayland-host")]
         let capture_key = key.clone();
+        let retry = Arc::new(AtomicBool::new(false));
+        let capture_retry = retry.clone();
+        let mut capture_settings = updates.clone();
         #[cfg(feature = "wayland-host")]
         let gate_c = gate.clone();
         let local_clip_c = local_clip_tx.clone();
@@ -627,6 +629,11 @@ async fn run_media(
                 report_c,
                 cursor_c,
                 capture_fps,
+                move || {
+                    let retry = capture_retry.swap(false, Ordering::AcqRel);
+                    let changed = capture_settings.borrow_and_update().has_changed();
+                    retry || changed || capture_key.load(Ordering::Acquire)
+                },
             ),
         });
         let encoder = media::Video {
@@ -640,7 +647,7 @@ async fn run_media(
             response: response.clone(),
         };
         let updates_c = updates.clone();
-        let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates_c, recycle));
+        let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates_c, recycle, &retry));
         let workers = media_workers(capture, video);
         tokio::pin!(workers);
         let step = loop {

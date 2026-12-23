@@ -520,9 +520,15 @@ impl StreamsState {
         &mut self,
         builder: &mut PacketBuilder<'a, 'b>,
         fair: bool,
+        min_priority: Option<i32>,
         stats: &mut FrameStats,
     ) {
         while builder.frame_space_remaining() > frame::Stream::SIZE_BOUND {
+            if min_priority
+                .is_some_and(|min_prio| self.pending.peek().is_none_or(|s| s.priority < min_prio))
+            {
+                break;
+            }
             // Pop the stream of the highest priority that currently has pending data. If
             // the stream still has some pending data left after writing, it will be
             // reinserted, otherwise not
@@ -582,7 +588,7 @@ impl StreamsState {
         tbuf.start_new_datagram_with_size(capacity);
         let builder = &mut PacketBuilder::simple_data_buf(&mut tbuf);
         let stats = &mut FrameStats::default();
-        self.write_stream_frames(builder, fair, stats);
+        self.write_stream_frames(builder, fair, None, stats);
         builder.sent_frames().stream_frames.clone()
     }
 

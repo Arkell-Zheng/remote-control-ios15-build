@@ -13,6 +13,48 @@ pub struct Room {
     pub p: Vec<String>,
 }
 
+pub fn is_valid_peer_url(peer: &str) -> bool {
+    if peer.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = peer.split_once("://") else {
+        return false;
+    };
+    let allow_path = match scheme {
+        "tcp" | "udp" | "wg" | "quic" => false,
+        "ws" | "wss" => true,
+        _ => return false,
+    };
+    if rest.contains(['?', '#', '@']) {
+        return false;
+    }
+    let authority = if allow_path {
+        rest.split_once('/').map_or(rest, |(auth, _)| auth)
+    } else {
+        if rest.contains('/') {
+            return false;
+        }
+        rest
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|p| p != 0)
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        !inner.is_empty() && !inner.contains(['[', ']'])
+    } else {
+        !host.contains([':', '[', ']'])
+    }
+}
+
 pub fn decode_room(code: &str) -> Result<Room> {
     ensure!(code.len() <= 512, "room code too long");
     let body = code.strip_prefix("rcet1:").ok_or_else(|| anyhow::anyhow!("invalid room prefix"))?;
@@ -37,10 +79,7 @@ pub fn decode_room(code: &str) -> Result<Room> {
     let room: Room = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid room data"))?;
     ensure!(!room.n.trim().is_empty() && !room.s.is_empty() && !room.p.is_empty(), "incomplete room");
     for peer in &room.p {
-        let (scheme, addr) = peer.split_once("://").ok_or_else(|| anyhow::anyhow!("invalid room peer"))?;
-        ensure!(matches!(scheme, "tcp" | "udp") && !addr.contains(['/', '?', '#', '@']) && !addr.chars().any(char::is_whitespace), "invalid room peer");
-        let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("missing peer port"))?;
-        ensure!(!host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0), "invalid room peer");
+        ensure!(is_valid_peer_url(peer), "invalid room peer");
     }
     Ok(room)
 }
@@ -267,6 +306,44 @@ mod tests {
         assert_eq!(decode_room(code).unwrap().p, ["tcp://x:1"]);
         for bad in [format!("{code}="), format!("{code}A"), "rc1:x".into(), format!("rcet1:{}", "x".repeat(507))] {
             assert!(decode_room(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_url_validation_supports_six_schemes_and_ws_paths() {
+        for ok in [
+            "tcp://x:11010",
+            "udp://x:11010",
+            "ws://x:11011",
+            "ws://x:80/ws",
+            "wss://x:443/easytier/ws",
+            "wg://x:11011",
+            "quic://x:11012",
+            "tcp://[::1]:11010",
+            "wss://[2001:db8::1]:443/ws",
+        ] {
+            assert!(is_valid_peer_url(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "x:11010",
+            "http://x:80",
+            "TCP://x:11010",
+            "tcp://x:0",
+            "tcp://x:65536",
+            "tcp://x:+11010",
+            "tcp://:11010",
+            "tcp://x:11010/path",
+            "udp://x:11010/path",
+            "wg://x:11011/path",
+            "quic://x:11012/path",
+            "ws://x:11011/ws?a=1",
+            "wss://x:443/ws#frag",
+            "ws://user@x:11011/ws",
+            "tcp://x:11010 bad",
+            "tcp://[::1]",
+        ] {
+            assert!(!is_valid_peer_url(bad), "expected invalid: {bad}");
         }
     }
 

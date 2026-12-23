@@ -278,6 +278,11 @@ pub(super) struct PathData {
     #[cfg(feature = "qlog")]
     recovery_metrics: RecoveryMetrics,
 
+    /// Adaptive RFC 9002 §6.1.1 packet reordering threshold for Data space.
+    pub(super) packet_threshold: u32,
+    /// Adaptive RFC 9002 §6.1.2 time reordering threshold multiplier for Data space.
+    pub(super) time_threshold: f32,
+
     /// Tag uniquely identifying a path in a connection.
     ///
     /// When a migration happens on the same [`PathId`] we still detect a change in the
@@ -346,6 +351,8 @@ impl PathData {
             draining: false,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
+            packet_threshold: config.packet_threshold,
+            time_threshold: config.time_threshold,
             generation,
         }
     }
@@ -394,6 +401,8 @@ impl PathData {
             draining: false,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
+            packet_threshold: prev.packet_threshold,
+            time_threshold: prev.time_threshold,
             generation,
         }
     }

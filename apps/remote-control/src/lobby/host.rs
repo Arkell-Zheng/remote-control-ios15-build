@@ -73,7 +73,8 @@ use windows::{
             Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{
                 CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-                GetClientRect, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HTCAPTION, HTCLIENT,
+                GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+                HTCAPTION, HTCLIENT,
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
@@ -1766,7 +1767,11 @@ impl<A: LobbyApp> ActiveHost<A> {
     }
 
     fn bg_active(&self, bg: &BgAmbient) -> bool {
-        bg.animate && self.window_focused && self.is_window_drawable()
+        bg.animate
+            && self.window_focused
+            && self.is_window_drawable()
+            && !self.renderer.gpu.present_occluded
+            && unsafe { GetForegroundWindow() == self.hwnd }
     }
 
     fn advance_bg_time(&mut self, bg: &BgAmbient) {
@@ -1979,7 +1984,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             skip_next_redraw: false,
-            window_focused: false,
+            window_focused: unsafe { GetForegroundWindow() == hwnd },
             was_minimized: false,
             bg_time: 0.0,
             bg_last_step: None,
@@ -2146,7 +2151,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             && bg_when <= now
         {
             let bg = host.app.bg_ambient();
-            let active = bg.animate && host.window_focused && host.is_window_drawable();
+            let active = host.bg_active(&bg);
             match next_bg_frame(active, host.renderer.has_cached_frame) {
                 BgFrame::Stop => {
                     host.next_bg_tick = None;
@@ -2170,7 +2175,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                             host.retry_missing_target();
                         }
                     }
-                    host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
+                    host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
                 }
             }
         }

@@ -89,6 +89,7 @@ struct GdiCapture {
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
     bits: *const u8,
+    last_pixels: Vec<u8>, // Scoped to this fixed-size DIB; empty on every capture rebuild.
     last_grab: Option<Instant>,
     consecutive_black: u32,
     reported_all_black: bool,
@@ -274,6 +275,7 @@ impl Capture {
                     bmp,
                     old_bmp,
                     bits: bits_ptr as *const u8,
+                    last_pixels: Vec::new(),
                     last_grab: None,
                     consecutive_black: 0,
                     reported_all_black: false,
@@ -603,6 +605,15 @@ fn is_bgrx_all_black(buf: &[u8], width: u32, height: u32) -> bool {
     true
 }
 
+/// A 32bpp DIB row is already DWORD-aligned: all bytes in `pixels` belong to the frame.
+fn remember_changed_gdi_frame(previous: &mut Vec<u8>, pixels: &[u8]) -> bool {
+    if previous.as_slice() == pixels {
+        return false;
+    }
+    pixels.clone_into(previous);
+    true
+}
+
 fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms: u32) -> Result<Grab> {
     if let Some(prev) = gdi.last_grab {
         let elapsed = prev.elapsed();
@@ -636,6 +647,7 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
         );
         let _ = ReleaseDC(None, hdc_screen);
         ok.context("BitBlt desktop capture")?;
+        // Finish GDI writes before reading the DIB section through its bits pointer.
         if !GdiFlush().as_bool() {
             log!("GDI fallback: GdiFlush returned false");
         }
@@ -658,6 +670,9 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
         } else {
             gdi.consecutive_black = 0;
         }
+        if !remember_changed_gdi_frame(&mut gdi.last_pixels, slice) {
+            return Ok(Grab::Timeout);
+        }
         gpu.ctx.UpdateSubresource(image, 0, None, gdi.bits as *const _, gdi.width * 4, 0);
         let mut qpc = 0i64;
         let _ = QueryPerformanceCounter(&mut qpc);
@@ -667,7 +682,21 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, Grab, dxgi_frame_is_fresh, is_bgrx_all_black};
+    use super::{Capture, Grab, dxgi_frame_is_fresh, is_bgrx_all_black, remember_changed_gdi_frame};
+
+    #[test]
+    fn gdi_skips_identical_frames_but_detects_one_changed_pixel() {
+        let mut previous = Vec::new();
+        let mut frame = vec![0; 64 * 64 * 4];
+        assert!(remember_changed_gdi_frame(&mut previous, &frame));
+        assert!(!remember_changed_gdi_frame(&mut previous, &frame));
+
+        // Last pixel is outside the sparse black-diagnostic grid.
+        frame[(64 * 64 - 1) * 4 + 2] = 1;
+        assert!(remember_changed_gdi_frame(&mut previous, &frame));
+        assert!(!remember_changed_gdi_frame(&mut previous, &frame));
+    }
+
 
     #[test]
     fn dxgi_zero_last_present_time_is_never_treated_as_fresh() {

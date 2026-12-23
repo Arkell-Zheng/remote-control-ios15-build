@@ -11,32 +11,37 @@ use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_
 #[cfg(win_mac_desktop)]
 use super::state::LOBBY_GONE;
 
-// Compare the value carried by write_row, not raw RTT jitter.
-fn path_status_changed(old: Status, new: Status) -> bool {
-    if old == new { return false; }
-    match (old, new) {
-        (Status::Online { rtt_ms: a, path: pa }, Status::Online { rtt_ms: b, path: pb }) =>
-            pa != pb || format!("{a:.1}") != format!("{b:.1}"),
-        _ => true,
-    }
-}
-
-#[test]
-fn issue111_path_status_matches_wire_precision() {
-    let online = |rtt_ms, path| Status::Online { rtt_ms, path };
-    let direct = |rtt| online(rtt, PathKind::Direct);
-    assert!(!path_status_changed(direct(12.21), direct(12.24)));
-    assert!(path_status_changed(direct(12.24), direct(12.26)));
-    // Decimal formatting ties to even: 1.25 is sent as 1.2, not 1.3.
-    assert!(!path_status_changed(direct(1.24), direct(1.25)));
-    assert!(path_status_changed(direct(15.0), online(15.0, PathKind::Relay)));
-    assert!(path_status_changed(Status::Unreachable, direct(15.0)));
-    assert!(path_status_changed(direct(15.0), Status::Unreachable));
-    assert!(!path_status_changed(Status::Unreachable, Status::Unreachable));
-}
 
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
+
+fn rtt_display_bucket(rtt_ms: f64) -> Option<u32> {
+    if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        None
+    } else if rtt_ms < 1.0 {
+        Some(0)
+    } else {
+        Some(rtt_ms.round() as u32)
+    }
+}
+
+fn status_display_changed(prev: Status, next: Status) -> bool {
+    match (prev, next) {
+        (Status::Online { rtt_ms: a, path: pa }, Status::Online { rtt_ms: b, path: pb }) => {
+            if pa != pb {
+                return true;
+            }
+            if pa == PathKind::None {
+                return false;
+            }
+            match (rtt_display_bucket(a), rtt_display_bucket(b)) {
+                (Some(ba), Some(bb)) if ba >= 1 && bb >= 1 => ba != bb && (a - b).abs() >= 1.0,
+                (ba, bb) => ba != bb,
+            }
+        }
+        _ => prev != next,
+    }
+}
 
 pub(super) fn public_wan_socket(a: SocketAddr) -> bool {
     a.port() != 0 && match a {
@@ -440,6 +445,7 @@ impl Shared {
     }
 
     /// Status of a connected device from its connection's selected path.
+    /// Returns `true` when the display-visible status changed.
     pub(super) fn path_status(&self, st: &mut St, id: &EndpointId) -> bool {
         let Some(p) = st.peers.get_mut(id) else { return false };
         let Some(conn) = &p.conn else { return false };
@@ -450,9 +456,11 @@ impl Shared {
             p.public_since = None;
             false
         };
-        let status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
-        let mut changed = path_status_changed(p.status, status);
-        p.status = status;
+        let next = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
+        let mut changed = status_display_changed(p.status, next);
+        if changed {
+            p.status = next;
+        }
         let direct = net::direct_addr(conn).filter(|a| !a.ip().to_canonical().is_loopback());
         if direct.is_some() && p.reached_at != direct {
             p.reached_at = direct;

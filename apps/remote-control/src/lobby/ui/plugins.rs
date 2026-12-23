@@ -66,6 +66,7 @@ pub(super) struct RoomEditor {
     room: crate::plugin_easytier::Room,
     public_peers: Vec<bool>,
     custom_peers: String,
+    custom_peers_error: Option<String>,
     qr: Option<qr::QrCode>,
     expanded: bool,
     info_open: bool,
@@ -106,17 +107,24 @@ impl RoomEditor {
                 out.push((*url).to_owned());
             }
         }
-        for tok in self.custom_peers.split_whitespace() {
-            if !out.iter().any(|p| p == tok) {
-                out.push(tok.to_owned());
+        for tok in crate::plugin_easytier::parse_custom_peers(&self.custom_peers) {
+            if !out.iter().any(|p| p == &tok) {
+                out.push(tok);
             }
         }
         self.room.peers = out;
     }
 
+    fn first_invalid_custom_peer(&self) -> Option<String> {
+        let parsed = crate::plugin_easytier::parse_custom_peers(&self.custom_peers);
+        crate::plugin_easytier::first_invalid_peer(parsed.iter().map(String::as_str))
+            .map(str::to_owned)
+    }
+
     fn reset_default_peers(&mut self) {
         self.public_peers.fill(true);
         self.custom_peers.clear();
+        self.custom_peers_error = None;
         self.dirty = true;
         self.qr = None;
     }
@@ -680,6 +688,7 @@ impl App {
                     service: snap.service,
                     public_peers,
                     custom_peers,
+                    custom_peers_error: None,
                     room,
                     qr: None,
                     expanded: false,
@@ -794,17 +803,51 @@ impl App {
                     // Item 右侧为 right_to_left 排布：先画开关放最右，再画展开胶囊放其左。
                     if switch(ui, &mut editor.room.enabled, true, "EasyTier").changed() {
                         editor.qr = None;
-                        if editor.room.enabled
-                            && (editor.room.room_name.trim().is_empty() || editor.room.room_secret.trim().is_empty())
-                        {
-                            editor.room.enabled = false;
-                            editor.expanded = true;
-                            toast_msg = Some((
-                                Tone::Warn,
-                                tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
-                            ));
+                        if editor.room.enabled {
+                            editor.room.room_name = editor.room.room_name.trim().to_owned();
+                            if editor.room.room_name.is_empty() || editor.room.room_secret.is_empty() {
+                                editor.room.enabled = false;
+                                editor.expanded = true;
+                                toast_msg = Some((
+                                    Tone::Warn,
+                                    tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
+                                ));
+                            } else if let Some(bad) = editor.first_invalid_custom_peer() {
+                                editor.room.enabled = false;
+                                editor.expanded = true;
+                                editor.advanced_open = true;
+                                editor.custom_peers_error = Some(if is_en() {
+                                    format!("Invalid peer address: {bad}")
+                                } else {
+                                    format!("无效节点地址：{bad}")
+                                });
+                            } else {
+                                editor.sync_peers();
+                                if editor.room.peers.is_empty() {
+                                    editor.room.enabled = false;
+                                    editor.expanded = true;
+                                    editor.advanced_open = true;
+                                    editor.custom_peers_error = None;
+                                    toast_msg = Some((
+                                        Tone::Err,
+                                        tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                    ));
+                                } else {
+                                    editor.custom_peers_error = None;
+                                    if !super::backend::PREVIEW
+                                        && let Ok(json) = serde_json::to_string(&editor.room)
+                                    {
+                                        editor.dirty = false;
+                                        editor.pending_save_at = Some(Instant::now());
+                                        save_json = Some(json);
+                                    }
+                                }
+                            }
                         } else if !super::backend::PREVIEW {
-                            editor.sync_peers();
+                            editor.room.room_name = editor.room.room_name.trim().to_owned();
+                            if editor.first_invalid_custom_peer().is_none() {
+                                editor.sync_peers();
+                            }
                             if let Ok(json) = serde_json::to_string(&editor.room) {
                                 editor.dirty = false;
                                 editor.pending_save_at = Some(Instant::now());
@@ -916,20 +959,38 @@ impl App {
                             .show(ui)
                             .clicked()
                         {
-                            editor.sync_peers();
-                            if editor.room.peers.is_empty() {
+                            editor.room.room_name = editor.room.room_name.trim().to_owned();
+                            if editor.room.room_name.is_empty() || editor.room.room_secret.is_empty() {
                                 toast_msg = Some((
-                                    Tone::Err,
-                                    tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                    Tone::Warn,
+                                    tr("请先填写房间名和密码", "Enter room name and password").into(),
                                 ));
+                            } else if let Some(bad) = editor.first_invalid_custom_peer() {
+                                editor.advanced_open = true;
+                                editor.custom_peers_error = Some(if is_en() {
+                                    format!("Invalid peer address: {bad}")
+                                } else {
+                                    format!("无效节点地址：{bad}")
+                                });
                             } else {
-                                match serde_json::to_string(&editor.room) {
-                                    Ok(json) => {
-                                        editor.dirty = false;
-                                        editor.pending_save_at = Some(Instant::now());
-                                        save_json = Some(json);
+                                editor.sync_peers();
+                                if editor.room.peers.is_empty() {
+                                    editor.custom_peers_error = None;
+                                    toast_msg = Some((
+                                        Tone::Err,
+                                        tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                    ));
+                                } else {
+                                    editor.custom_peers_error = None;
+                                    editor.room.enabled = true;
+                                    match serde_json::to_string(&editor.room) {
+                                        Ok(json) => {
+                                            editor.dirty = false;
+                                            editor.pending_save_at = Some(Instant::now());
+                                            save_json = Some(json);
+                                        }
+                                        Err(_) => toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into())),
                                     }
-                                    Err(_) => toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into())),
                                 }
                             }
                         }
@@ -972,18 +1033,23 @@ impl App {
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(tr(
-                                "自定义节点（可选，空格分隔，支持 tcp:// 或 udp://）",
-                                "Custom peers (optional, space-separated tcp:// or udp://)",
+                                "自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）",
+                                "Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)",
                             ))
                             .font(font(12.0))
                             .color(c.text2),
                         );
                         ui.add_space(6.0);
                         let peers_edit = TextEdit::singleline(&mut editor.custom_peers)
-                            .hint_text("tcp://your-node.example:11010");
+                            .hint_text("tcp://node.example:11010, wss://node.example:11011/ws");
                         if set_field(ui, peers_edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
+                            editor.custom_peers_error = None;
+                        }
+                        if let Some(err) = &editor.custom_peers_error {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).font(font(12.0)).color(c.danger));
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {

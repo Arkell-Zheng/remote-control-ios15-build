@@ -482,6 +482,8 @@ impl Encoder {
                 let _ = mf::set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
                 let _ = mf::set_u32(c, &CODECAPI_AVEncMPVGOPSize, u16::MAX as u32);
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
+                let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).max(1) as u32;
+                let _ = mf::set_u32(c, &CODECAPI_AVEncNumWorkerThreads, threads);
             }
 
             let out = mf::create_media_type()?;
@@ -615,6 +617,11 @@ impl Encoder {
         matches!(self.backend, Backend::Qsv(_))
     }
 
+    /// Windows synchronous software H.264 MFT fallback.
+    pub fn is_software(&self) -> bool {
+        matches!(self.backend, Backend::SwMf(_))
+    }
+
     /// Whether the encoder holds an accepted input frame or ready output frame
     /// waiting to be drained via `poll_output` without submitting another input.
     pub fn has_pending_output(&self) -> bool {
@@ -674,13 +681,10 @@ impl Encoder {
         }
     }
 
-    /// Encodes one NV12 CPU frame by letting `fill` write tightly-packed NV12
-    /// (`width * height * 3 / 2` bytes) directly into the locked Media Foundation
-    /// input buffer, avoiding an intermediate packed `Vec<u8>` copy.
-    pub fn encode_nv12_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
+    pub(crate) fn encode_nv12_sample(&mut self, sample: IMFSample) -> Result<Option<Encoded>> {
         match &mut self.backend {
-            Backend::SwMf(s) => s.encode_with(fill),
-            _ => bail!("encode_nv12_with is only supported on the software H.264 backend"),
+            Backend::SwMf(s) => s.submit(sample),
+            _ => bail!("CPU NV12 input requires the software H.264 backend"),
         }
     }
 }
@@ -867,14 +871,13 @@ impl SwMfEncoder {
         if nv12_packed.len() < expected {
             bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
         }
-        self.encode_with(|dst| dst.copy_from_slice(&nv12_packed[..expected]))
+        self.submit(mf::sample_from_bytes(&nv12_packed[..expected], 0)?)
     }
 
-    fn encode_with(&mut self, fill: impl FnOnce(&mut [u8])) -> Result<Option<Encoded>> {
-        let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
+    fn submit(&mut self, sample: IMFSample) -> Result<Option<Encoded>> {
         let dur = 10_000_000 / self.fps as i64;
-        let sample = mf::sample_from_writer(expected, self.index * dur, fill)?;
         unsafe {
+            sample.SetSampleTime(self.index * dur)?;
             sample.SetSampleDuration(dur)?;
         }
         let force = self.codec.as_ref().filter(|_| self.key_next != KeyRequest::Idle)

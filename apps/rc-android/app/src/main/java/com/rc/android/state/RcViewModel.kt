@@ -140,6 +140,58 @@ internal val EASYTIER_PUBLIC_PEERS = listOf(
     EasyTierPublicPeer("海波", "Haibo", "tcp://225284.xyz:11010"),
 )
 
+internal fun isValidEasyTierPeerUrl(peer: String): Boolean {
+    if (peer.any { it.isWhitespace() }) return false
+    val sep = peer.indexOf("://")
+    if (sep <= 0) return false
+    val scheme = peer.substring(0, sep)
+    val rest = peer.substring(sep + 3)
+    val allowPath = when (scheme) {
+        "tcp", "udp", "wg", "quic" -> false
+        "ws", "wss" -> true
+        else -> return false
+    }
+    if (rest.any { it == '?' || it == '#' || it == '@' }) return false
+    val slash = rest.indexOf('/')
+    val authority = if (allowPath) {
+        if (slash >= 0) rest.substring(0, slash) else rest
+    } else {
+        if (slash >= 0) return false
+        rest
+    }
+    val colon = authority.lastIndexOf(':')
+    if (colon <= 0) return false
+    val host = authority.substring(0, colon)
+    val port = authority.substring(colon + 1)
+    if (port.isEmpty() || !port.all { it in '0'..'9' }) return false
+    val portNum = port.toIntOrNull() ?: return false
+    if (portNum !in 1..65535) return false
+    return if (host.startsWith('[')) {
+        host.endsWith(']') && host.length > 2 && host.substring(1, host.length - 1).none { it == '[' || it == ']' }
+    } else {
+        host.none { it == ':' || it == '[' || it == ']' }
+    }
+}
+
+internal fun parseCustomEasyTierPeers(raw: String): List<String> {
+    val out = LinkedHashSet<String>()
+    for (part in raw.split(Regex("[\\s,，;；]+"))) {
+        val tok = part.trim()
+        if (tok.isEmpty()) continue
+        val sep = tok.indexOf("://")
+        val normalized = if (sep > 0) {
+            tok.substring(0, sep).lowercase() + tok.substring(sep)
+        } else {
+            tok
+        }
+        out.add(normalized)
+    }
+    return out.toList()
+}
+
+internal fun firstInvalidEasyTierPeer(peers: Iterable<String>): String? =
+    peers.firstOrNull { !isValidEasyTierPeerUrl(it) }
+
 internal data class PendingFiles(
     val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
     val textCount: Int, val textPreview: String?,
@@ -1274,12 +1326,20 @@ class RcViewModel : ViewModel(), NativeCallback {
         val ctx = appContext ?: return false
         val normalized = room.copy(
             name = room.name.trim(),
-            peers = room.peers.map(String::trim).filter(String::isNotEmpty).distinct(),
+            peers = room.peers.map { p ->
+                val trimmed = p.trim()
+                val sep = trimmed.indexOf("://")
+                if (sep > 0) trimmed.substring(0, sep).lowercase() + trimmed.substring(sep) else trimmed
+            }.filter(String::isNotEmpty).distinct(),
         )
         val json = JSONObject().put("n", normalized.name).put("s", normalized.password)
             .put("p", org.json.JSONArray(normalized.peers)).toString()
         val code = "rcet1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
-        val valid = decodeRoom(code) != null
+        val valid = normalized.name.isNotEmpty() &&
+            normalized.password.isNotEmpty() &&
+            normalized.peers.isNotEmpty() &&
+            firstInvalidEasyTierPeer(normalized.peers) == null &&
+            decodeRoom(code) != null
         val prefs = ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         if (!enable) {
             if (!RcNative.nativeSetEasyTier("")) return false

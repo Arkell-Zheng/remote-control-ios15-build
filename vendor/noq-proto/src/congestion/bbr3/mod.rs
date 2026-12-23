@@ -1740,7 +1740,8 @@ impl Bbr3 {
         if largest_packet_num_acked.is_some() {
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
+            }
+            if app_limited {
                 self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
             let round_count = self.round_count;
@@ -7075,5 +7076,24 @@ mod test {
         bbr.on_packet_sent(t_send, 1200, 2, SpaceKind::Data);
         bbr.on_ack(t_send + Duration::from_millis(96), t_send, 1200, 2, SpaceKind::Data, false, &rtt_96);
         assert_eq!(bbr.min_rtt, Duration::from_millis(96));
+    }
+
+    #[test]
+    fn app_limited_rearms_when_delivered_crosses_marker() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let t0 = Instant::now();
+        bbr.delivered = 5000;
+        bbr.app_limited = 4000;
+
+        // When delivered crosses app_limited while the connection is still app_limited,
+        // on_end_acks must re-arm app_limited instead of leaving it at 0 and exposing
+        // the next quiet-screen packet as a non-app-limited max_bw sample.
+        bbr.on_end_acks(t0, 1200, true, Some(10), SpaceKind::Data);
+        assert_eq!(bbr.app_limited, 6200);
+
+        // When the connection is no longer app_limited, crossing the marker clears it.
+        bbr.delivered = 7000;
+        bbr.on_end_acks(t0, 1200, false, Some(11), SpaceKind::Data);
+        assert_eq!(bbr.app_limited, 0);
     }
 }
