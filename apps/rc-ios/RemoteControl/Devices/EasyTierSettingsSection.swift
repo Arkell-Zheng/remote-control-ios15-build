@@ -26,16 +26,9 @@ struct EasyTierSettingsSection: View {
             get: { model.easyTierEnabled },
             set: { next in
                 if next {
-                    if model.saveEasyTierRoom(draftRoom, enable: true) {
-                        feedback = Feedback(ok: true, message: model.tr("已启用 EasyTier 组网", "EasyTier mesh enabled"))
-                    } else {
-                        feedback = Feedback(
-                            ok: false,
-                            message: model.tr("请先填写房间名称、密码并至少保留一个有效节点", "Enter a room name, password, and at least one valid node")
-                        )
-                    }
+                    feedback = model.saveEasyTierRoom(draftRoom, enable: true)
                 } else {
-                    model.setEasyTierEnabled(false)
+                    model.disableEasyTier()
                     feedback = nil
                 }
             }
@@ -116,13 +109,18 @@ struct EasyTierSettingsSection: View {
                 Spacer(minLength: 0)
 
                 Button(model.tr("保存", "Save")) {
-                    saveDraft()
+                    feedback = model.saveEasyTierRoom(draftRoom)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(!hasValidDraft)
             }
 
+            if model.easyTierRoomUnavailable {
+                Text(model.tr("无法读取已保存的房间，请解锁设备后重试", "Cannot read the saved room. Unlock the device and try again."))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
             if let feedback {
                 Label(feedback.message, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.footnote)
@@ -162,21 +160,6 @@ struct EasyTierSettingsSection: View {
         peers = model.easyTierRoom.peers.isEmpty ? EasyTierPublicPeer.defaultURLs : model.easyTierRoom.peers
     }
 
-    private func saveDraft() {
-        if model.saveEasyTierRoom(draftRoom) {
-            feedback = Feedback(
-                ok: true,
-                message: model.easyTierEnabled
-                    ? model.tr("已保存并应用到当前组网", "Saved and applied")
-                    : model.tr("已保存，打开上方开关即可启用", "Saved; turn on the switch above to enable")
-            )
-        } else {
-            feedback = Feedback(
-                ok: false,
-                message: model.tr("请填写房间名称、密码和至少一个有效节点（tcp/udp/ws/wss/wg/quic://host:port）", "Enter a room name, password, and at least one valid node (tcp/udp/ws/wss/wg/quic://host:port)")
-            )
-        }
-    }
 
     private func importRoomCode(_ raw: String) {
         let result = model.applyEasyTierRoomCode(raw, enable: true)

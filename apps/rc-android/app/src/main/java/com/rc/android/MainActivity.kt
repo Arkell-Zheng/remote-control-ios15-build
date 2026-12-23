@@ -157,7 +157,7 @@ class MainActivity : ComponentActivity() {
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
-            var pendingRoom by remember { mutableStateOf<com.rc.android.model.EasyTierRoom?>(null) }
+            var pendingRoom by remember { mutableStateOf<Pair<String, com.rc.android.model.EasyTierRoom>?>(null) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
@@ -169,13 +169,14 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
-            pendingRoom?.let { room ->
+            pendingRoom?.let { scanned ->
+                val room = scanned.second
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { pendingRoom = null },
                     title = { Text(if (strings.isEn) "Import EasyTier room?" else "导入 EasyTier 房间？") },
                     text = { Text(room.name + "\n" + room.peers.joinToString("\n")) },
                     confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                        if (!vm.saveRoom(room, state.easyTier.enabled)) vm.showToast(if (strings.isEn) "Invalid room" else "房间配置无效")
+                        if (!vm.importRoom(scanned)) vm.showToast(if (strings.isEn) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
                         pendingRoom = null
                     }) { Text(if (strings.isEn) "Import" else "导入") } },
                     dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(if (strings.isEn) "Cancel" else "取消") } },
@@ -474,7 +475,7 @@ class MainActivity : ComponentActivity() {
                                         onDecodedCode = { code ->
                                             qrScannerOpen = false
                                             if (code.startsWith("rcet1:")) {
-                                                pendingRoom = vm.decodeRoom(code)
+                                                pendingRoom = vm.decodeRoom(code)?.let { code to it }
                                                 if (pendingRoom == null) vm.showToast(if (strings.isEn) "Invalid room code" else "房间码无效")
                                             } else vm.pasteCode(code, showToastResult = true)
                                         },

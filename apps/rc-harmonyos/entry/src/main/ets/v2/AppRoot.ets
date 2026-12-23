@@ -485,7 +485,7 @@ export struct AppRoot {
     this.applyOrientation(nextPref);
   }
 
-  private handleDecodedQrCode(code: string): void {
+  private async handleDecodedQrCode(code: string): Promise<void> {
     this.qrScannerOpen = false;
     const trimmed = code.trim();
     if (trimmed.length === 0) {
@@ -496,7 +496,7 @@ export struct AppRoot {
         this.store.showToast(this.strings.isEn ? 'Invalid EasyTier QR code.' : '无效的 EasyTier 二维码');
         return;
       }
-      if (this.store.setEasyTier(trimmed, true)) {
+      if (await this.store.setEasyTier(trimmed, true)) {
         this.store.showToast(this.strings.savedTick);
       } else {
         this.store.showToast(this.strings.isEn ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败');

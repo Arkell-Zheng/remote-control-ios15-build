@@ -988,18 +988,18 @@ export struct SettingsScreen {
                 RcSwitch({
                   checked: this.store.easyTier.enabled,
                   darkOverlay: false,
-                  onCheckedChange: (enable: boolean) => {
+                  onCheckedChange: async (enable: boolean) => {
                     const en: boolean = this.strings.isEn;
                     if (!enable) {
-                      this.store.setEasyTier('', false);
-                      this.easyTierFormError = null;
+                      const ok = await this.store.setEasyTier('', false);
+                      this.easyTierFormError = ok ? null : (en ? 'Could not pause EasyTier.' : '未能停用 EasyTier');
                     } else if (this.easyTierName.trim().length === 0 || this.easyTierPassword.length === 0) {
                       this.easyTierExpanded = true;
                       this.easyTierFormError = en
                         ? 'Enter room name and password, then tap Save.'
                         : '请先填写房间名和密码，再点击保存';
                     } else {
-                      const ok: boolean = this.store.saveEasyTierRoom(
+                      const ok: boolean = await this.store.saveEasyTierRoom(
                         this.easyTierName,
                         this.easyTierPassword,
                         this.collectEasyTierPeers(),
@@ -1008,8 +1008,8 @@ export struct SettingsScreen {
                       this.easyTierFormError = ok
                         ? null
                         : (en
-                          ? 'Invalid room name, password, or peer address.'
-                          : '房间名、密码或节点地址无效');
+                          ? 'Could not save or apply the room. Check the room details.'
+                          : '无法保存或应用房间，请检查房间配置');
                     }
                   },
                   onHaptic: () => this.onHaptic(),
@@ -1187,8 +1187,9 @@ export struct SettingsScreen {
                 LiquidRowPillButton({
                   text: this.strings.isEn ? 'Save' : '保存',
                   pillStyle: PillButtonStyle.Primary,
-                  onAction: () => {
-                    const ok: boolean = this.store.saveEasyTierRoom(
+                  onAction: async () => {
+                    this.easyTierShowSaved = false;
+                    const ok: boolean = await this.store.saveEasyTierRoom(
                       this.easyTierName,
                       this.easyTierPassword,
                       this.collectEasyTierPeers(),
@@ -1198,9 +1199,10 @@ export struct SettingsScreen {
                       this.easyTierFormError = null;
                       this.triggerEasyTierSavedBadge();
                     } else {
+                      this.easyTierShowSaved = false;
                       this.easyTierFormError = this.strings.isEn
-                        ? 'Enter room name, password, and valid peer addresses.'
-                        : '请填写房间名和密码（节点地址需有效）';
+                        ? 'Could not save the room. Check the room details.'
+                        : '无法保存房间，请检查房间配置';
                     }
                   },
                   onHaptic: () => this.onHaptic(),
@@ -1683,11 +1685,11 @@ export struct SettingsScreen {
       if (this.showQrScannerForEasyTier) {
         QrScannerScreen({
           open: true,
-          onDecodedCode: (code: string) => {
+          onDecodedCode: async (code: string) => {
             this.showQrScannerForEasyTier = false;
             const parsed: EasyTierRoom | null = parseEasyTierCode(code);
             if (parsed !== null) {
-              if (this.store.setEasyTier(code, true)) {
+              if (await this.store.setEasyTier(code, true)) {
                 this.easyTierFormError = null;
                 this.store.showToast(this.strings.savedTick);
               } else {

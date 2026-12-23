@@ -63,7 +63,12 @@ const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 pub(super) struct RoomEditor {
     id: iroh::EndpointId,
     service: bool,
-    room: crate::plugin_easytier::Room,
+    enabled: bool,
+    room_name: String,
+    peers: Vec<String>,
+    has_secret: bool,
+    new_secret: String,
+    load_error: Option<String>,
     public_peers: Vec<bool>,
     custom_peers: String,
     custom_peers_error: Option<String>,
@@ -77,9 +82,29 @@ pub(super) struct RoomEditor {
     preview: PreviewSim,
 }
 
+impl Drop for RoomEditor {
+    fn drop(&mut self) {
+        crate::plugin_easytier::wipe_string(&mut self.new_secret);
+    }
+}
+
 impl RoomEditor {
     pub(super) fn clear_qr(&mut self) {
         self.qr = None;
+    }
+
+    fn has_effective_secret(&self) -> bool {
+        !self.new_secret.is_empty() || self.has_secret
+    }
+
+    fn build_save_json(&self) -> Result<String, serde_json::Error> {
+        let save = crate::plugin_easytier::RoomSave {
+            enabled: self.enabled,
+            room_name: self.room_name.clone(),
+            peers: self.peers.clone(),
+            new_secret: (!self.new_secret.is_empty()).then(|| self.new_secret.clone()),
+        };
+        serde_json::to_string(&save)
     }
 
     fn split_peers(peers: &[String]) -> (Vec<bool>, String) {
@@ -112,7 +137,7 @@ impl RoomEditor {
                 out.push(tok);
             }
         }
-        self.room.peers = out;
+        self.peers = out;
     }
 
     fn first_invalid_custom_peer(&self) -> Option<String> {
@@ -643,7 +668,9 @@ impl App {
     fn easytier_card(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let mut install_plugin = false;
         let mut remove_plugin = false;
-        let mut save_json: Option<String> = None;
+        let mut save_req: Option<(bool, String)> = None;
+        let mut fetch_qr = false;
+        let mut retry_load = false;
         let mut toast_msg: Option<(Tone, String)> = None;
         let mut open_repo = false;
 
@@ -662,34 +689,46 @@ impl App {
             };
 
             if self.easytier.as_ref().is_none_or(|e| e.id != id || e.service != snap.service) {
-                let room = if super::backend::PREVIEW {
-                    let mut preview_room = crate::plugin_easytier::Room::default();
-                    preview_room.enabled = true;
-                    preview_room.room_name = "my-home-room".into();
-                    preview_room.room_secret = "preview-secret".into();
-                    preview_room
+                let loaded = if super::backend::PREVIEW {
+                    Ok(crate::plugin_easytier::RoomSummary {
+                        enabled: true,
+                        room_name: "my-home-room".into(),
+                        peers: crate::plugin_easytier::Room::default().peers,
+                        has_secret: true,
+                    })
                 } else {
-                    match crate::plugin_easytier::Room::local(id, snap.service) {
-                        Ok(room) => room,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
-                                .title_badge(tr("异常", "Error"), c.red_tint, c.danger)
-                                .desc(&msg)
-                                .first(true)
-                                .show(ui, |_| {});
-                            return;
-                        }
-                    }
+                    self.b
+                        .request("easytier-room")
+                        .and_then(|raw| {
+                            serde_json::from_str::<crate::plugin_easytier::RoomSummary>(&raw)
+                                .map_err(|_| anyhow::anyhow!("房间设置无效"))
+                        })
                 };
-                let (public_peers, custom_peers) = RoomEditor::split_peers(&room.peers);
+                let (summary, load_error) = match loaded {
+                    Ok(summary) => (summary, None),
+                    Err(e) => (
+                        crate::plugin_easytier::RoomSummary {
+                            enabled: false,
+                            room_name: String::new(),
+                            peers: Vec::new(),
+                            has_secret: false,
+                        },
+                        Some(e.to_string()),
+                    ),
+                };
+                let (public_peers, custom_peers) = RoomEditor::split_peers(&summary.peers);
                 self.easytier = Some(RoomEditor {
                     id,
                     service: snap.service,
+                    enabled: summary.enabled,
+                    room_name: summary.room_name,
+                    peers: summary.peers,
+                    has_secret: summary.has_secret,
+                    new_secret: String::new(),
+                    load_error,
                     public_peers,
                     custom_peers,
                     custom_peers_error: None,
-                    room,
                     qr: None,
                     expanded: false,
                     info_open: false,
@@ -702,9 +741,22 @@ impl App {
             }
 
             let editor = self.easytier.as_mut().unwrap();
+            if let Some(err) = editor.load_error.clone() {
+                Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
+                    .title_badge(tr("异常", "Error"), c.red_tint, c.danger)
+                    .desc(&err)
+                    .first(true)
+                    .right_width(88.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("重试", "Retry")).height(30.0).show(ui).clicked() {
+                            retry_load = true;
+                        }
+                    });
+                return;
+            }
 
             let (phase, status_text) = if super::backend::PREVIEW {
-                editor.preview.step(ui.ctx(), editor.room.enabled, snap.easytier.as_str(), &mut editor.expanded)
+                editor.preview.step(ui.ctx(), editor.enabled, snap.easytier.as_str(), &mut editor.expanded)
             } else {
                 let p = easytier_phase(&snap.easytier);
                 if editor.was_installing && p == InstallPhase::Installed {
@@ -713,18 +765,18 @@ impl App {
                 editor.was_installing = p == InstallPhase::Installing;
                 // 若后台拒绝了启用（如节点地址校验失败），超时后将开关回正为实际停用态。
                 if snap.easytier == "已安装，未启用" {
-                    if editor.room.enabled && !editor.dirty {
+                    if editor.enabled && !editor.dirty {
                         let wait = editor.pending_save_at.map_or(Duration::ZERO, |t| {
                             Duration::from_millis(1500).saturating_sub(t.elapsed())
                         });
                         if wait.is_zero() {
-                            editor.room.enabled = false;
+                            editor.enabled = false;
                             editor.pending_save_at = None;
                         } else {
                             ui.ctx().request_repaint_after(wait);
                         }
                     }
-                } else if snap.easytier != "正在保存设置" {
+                } else {
                     editor.pending_save_at = None;
                 }
                 (p, snap.easytier.as_str())
@@ -801,19 +853,20 @@ impl App {
                 InstallPhase::Installed => {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     // Item 右侧为 right_to_left 排布：先画开关放最右，再画展开胶囊放其左。
-                    if switch(ui, &mut editor.room.enabled, true, "EasyTier").changed() {
+                    let prev_enabled = editor.enabled;
+                    if switch(ui, &mut editor.enabled, true, "EasyTier").changed() {
                         editor.qr = None;
-                        if editor.room.enabled {
-                            editor.room.room_name = editor.room.room_name.trim().to_owned();
-                            if editor.room.room_name.is_empty() || editor.room.room_secret.is_empty() {
-                                editor.room.enabled = false;
+                        if editor.enabled {
+                            editor.room_name = editor.room_name.trim().to_owned();
+                            if editor.room_name.is_empty() || !editor.has_effective_secret() {
+                                editor.enabled = false;
                                 editor.expanded = true;
                                 toast_msg = Some((
                                     Tone::Warn,
                                     tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
                                 ));
                             } else if let Some(bad) = editor.first_invalid_custom_peer() {
-                                editor.room.enabled = false;
+                                editor.enabled = false;
                                 editor.expanded = true;
                                 editor.advanced_open = true;
                                 editor.custom_peers_error = Some(if is_en() {
@@ -823,8 +876,8 @@ impl App {
                                 });
                             } else {
                                 editor.sync_peers();
-                                if editor.room.peers.is_empty() {
-                                    editor.room.enabled = false;
+                                if editor.peers.is_empty() {
+                                    editor.enabled = false;
                                     editor.expanded = true;
                                     editor.advanced_open = true;
                                     editor.custom_peers_error = None;
@@ -835,23 +888,19 @@ impl App {
                                 } else {
                                     editor.custom_peers_error = None;
                                     if !super::backend::PREVIEW
-                                        && let Ok(json) = serde_json::to_string(&editor.room)
+                                        && let Ok(json) = editor.build_save_json()
                                     {
-                                        editor.dirty = false;
-                                        editor.pending_save_at = Some(Instant::now());
-                                        save_json = Some(json);
+                                        save_req = Some((prev_enabled, json));
                                     }
                                 }
                             }
                         } else if !super::backend::PREVIEW {
-                            editor.room.room_name = editor.room.room_name.trim().to_owned();
+                            editor.room_name = editor.room_name.trim().to_owned();
                             if editor.first_invalid_custom_peer().is_none() {
                                 editor.sync_peers();
                             }
-                            if let Ok(json) = serde_json::to_string(&editor.room) {
-                                editor.dirty = false;
-                                editor.pending_save_at = Some(Instant::now());
-                                save_json = Some(json);
+                            if let Ok(json) = editor.build_save_json() {
+                                save_req = Some((prev_enabled, json));
                             }
                         }
                     }
@@ -898,7 +947,7 @@ impl App {
                     .sub()
                     .right_width(240.0)
                     .show(ui, |ui| {
-                        let edit = TextEdit::singleline(&mut editor.room.room_name)
+                        let edit = TextEdit::singleline(&mut editor.room_name)
                             .hint_text(tr("输入房间名", "Enter room name"));
                         if set_field(ui, edit, vec2(220.0, 32.0), 12, font(14.0), true).changed() {
                             editor.dirty = true;
@@ -911,9 +960,14 @@ impl App {
                     .sub()
                     .right_width(240.0)
                     .show(ui, |ui| {
-                        let edit = TextEdit::singleline(&mut editor.room.room_secret)
+                        let hint = if editor.has_secret {
+                            tr("已保存（留空保持不变）", "Saved (leave blank to keep)")
+                        } else {
+                            tr("输入房间密码", "Enter room password")
+                        };
+                        let edit = TextEdit::singleline(&mut editor.new_secret)
                             .password(true)
-                            .hint_text(tr("输入房间密码", "Enter room password"));
+                            .hint_text(hint);
                         if set_field(ui, edit, vec2(220.0, 32.0), 12, font(14.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
@@ -959,8 +1013,8 @@ impl App {
                             .show(ui)
                             .clicked()
                         {
-                            editor.room.room_name = editor.room.room_name.trim().to_owned();
-                            if editor.room.room_name.is_empty() || editor.room.room_secret.is_empty() {
+                            editor.room_name = editor.room_name.trim().to_owned();
+                            if editor.room_name.is_empty() || !editor.has_effective_secret() {
                                 toast_msg = Some((
                                     Tone::Warn,
                                     tr("请先填写房间名和密码", "Enter room name and password").into(),
@@ -974,7 +1028,7 @@ impl App {
                                 });
                             } else {
                                 editor.sync_peers();
-                                if editor.room.peers.is_empty() {
+                                if editor.peers.is_empty() {
                                     editor.custom_peers_error = None;
                                     toast_msg = Some((
                                         Tone::Err,
@@ -982,14 +1036,14 @@ impl App {
                                     ));
                                 } else {
                                     editor.custom_peers_error = None;
-                                    editor.room.enabled = true;
-                                    match serde_json::to_string(&editor.room) {
-                                        Ok(json) => {
-                                            editor.dirty = false;
-                                            editor.pending_save_at = Some(Instant::now());
-                                            save_json = Some(json);
+                                    let prev_enabled = editor.enabled;
+                                    editor.enabled = true;
+                                    match editor.build_save_json() {
+                                        Ok(json) => save_req = Some((prev_enabled, json)),
+                                        Err(_) => {
+                                            editor.enabled = prev_enabled;
+                                            toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into()));
                                         }
-                                        Err(_) => toast_msg = Some((Tone::Err, tr("设置无效", "Invalid settings").into())),
                                     }
                                 }
                             }
@@ -1067,12 +1121,24 @@ impl App {
                                         Tone::Warn,
                                         tr("请先点击「保存并应用」再生成二维码", "Save and apply changes before showing QR").into(),
                                     ));
-                                } else {
+                                } else if super::backend::PREVIEW {
                                     editor.sync_peers();
-                                    match editor.room.code() {
+                                    let preview_room = crate::plugin_easytier::Room {
+                                        enabled: editor.enabled,
+                                        room_name: editor.room_name.clone(),
+                                        room_secret: if editor.new_secret.is_empty() {
+                                            "preview-secret".into()
+                                        } else {
+                                            editor.new_secret.clone()
+                                        },
+                                        peers: editor.peers.clone(),
+                                    };
+                                    match preview_room.code() {
                                         Ok(code) => editor.qr = qr::QrCode::encode(&code),
                                         Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
                                     }
+                                } else {
+                                    fetch_qr = true;
                                 }
                             }
                         });
@@ -1105,17 +1171,53 @@ impl App {
             });
         });
 
+        if retry_load {
+            self.easytier = None;
+        }
         if install_plugin {
             self.b.act("easytier-install");
         }
         if remove_plugin {
             self.b.act("easytier-remove");
         }
-        if let Some(json) = save_json {
+        if let Some((prev_enabled, mut json)) = save_req {
             if super::backend::PREVIEW {
                 self.b.preview_only();
             } else {
-                self.b.act(&format!("easytier-save\t{json}"));
+                let mut line = format!("easytier-save\t{json}");
+                let res = self.b.request(&line);
+                crate::plugin_easytier::wipe_string(&mut line);
+                crate::plugin_easytier::wipe_string(&mut json);
+                match res {
+                    Ok(_) => {
+                        if let Some(editor) = self.easytier.as_mut() {
+                            if !editor.new_secret.is_empty() {
+                                editor.has_secret = true;
+                                crate::plugin_easytier::wipe_string(&mut editor.new_secret);
+                            }
+                            editor.dirty = false;
+                            editor.qr = None;
+                            editor.pending_save_at = Some(Instant::now());
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(editor) = self.easytier.as_mut() {
+                            editor.enabled = prev_enabled;
+                        }
+                        toast_msg = Some((Tone::Err, e.to_string()));
+                    }
+                }
+            }
+        }
+        if fetch_qr {
+            match self.b.request("easytier-room\tqr") {
+                Ok(mut code) => {
+                    if let Some(editor) = self.easytier.as_mut() {
+                        editor.qr = qr::QrCode::encode(&code);
+                    }
+                    crate::plugin_easytier::wipe_string(&mut code);
+                }
+                Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
             }
         }
         if open_repo && let Err(e) = crate::doctor::open_shell_target(EASYTIER_PLUGIN_REPO_URL) {

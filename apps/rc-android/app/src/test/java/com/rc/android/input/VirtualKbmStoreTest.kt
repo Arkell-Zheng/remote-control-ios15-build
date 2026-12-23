@@ -662,7 +662,7 @@ class VirtualKbmStoreTest {
         assertEquals(9, reloadedControls.getValue("k2").turboRateHz)
     }
 
-    private class FakeSharedPreferences : SharedPreferences {
+    internal class FakeSharedPreferences(var commitsSucceed: Boolean = true) : SharedPreferences {
         private val data = mutableMapOf<String, Any?>()
 
         override fun getAll(): MutableMap<String, *> = data.toMutableMap()
@@ -692,6 +692,7 @@ class VirtualKbmStoreTest {
             override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
             override fun clear() = apply { clearAll = true }
             override fun commit(): Boolean {
+                if (!commitsSucceed) return false
                 apply()
                 return true
             }

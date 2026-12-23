@@ -9,9 +9,29 @@ import {
   touchModeFromPref,
   VdisplayPref,
 } from '../../entry/src/main/ets/v2/model/Models.ts';
-import { deviceQualityPrefix } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
+import { deviceQualityPrefix, parsePrefsJson, serializePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
 
 describe('state/UserPrefsMemoryTest', () => {
+  it('migrates legacy code without stale fields resurrecting it on an ordinary save', () => {
+    const code = 'rcet1:' + Buffer.from(JSON.stringify({
+      n: 'test', s: 'not-a-credential', p: ['tcp://127.0.0.1:11010'],
+    })).toString('base64url');
+    const before = parsePrefsJson(JSON.stringify({ easyTierCode: code, easyTierEnabled: false, sibling: { count: 7 } }));
+    assert.equal(before.legacyEasyTierCode, code);
+    assert.equal(before.rawFields.has('easyTierCode'), false);
+    const pending = JSON.parse(serializePrefsJson(before.snapshot, before.rawFields, before.legacyEasyTierCode));
+    assert.equal(pending.easyTierCode, code);
+    before.rawFields.set('easyTierCode', code);
+    before.rawFields.set('easyTierCodeEnc', 'test-envelope');
+    const after = parsePrefsJson(serializePrefsJson(before.snapshot, before.rawFields));
+    const saved = JSON.parse(serializePrefsJson(after.snapshot.copy({ deviceName: 'edited' }), after.rawFields, after.legacyEasyTierCode));
+    assert.ok(!('easyTierCode' in saved));
+    assert.equal(saved.easyTierCodeEnc, 'test-envelope');
+    assert.equal(saved.easyTierEnabled, false);
+    assert.deepEqual(saved.sibling, { count: 7 });
+    assert.equal(saved.deviceName, 'edited');
+  });
+
   it('touchModePrefRoundTrips', () => {
     assert.equal(touchModeFromPref(TouchMode.Direct), TouchMode.Direct);
     assert.equal(touchModeFromPref(TouchMode.Trackpad), TouchMode.Trackpad);

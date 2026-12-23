@@ -123,6 +123,7 @@ final class AppModel: ObservableObject {
     @Published var relayOnly = false
     /// Built-in EasyTier mesh room configuration (no external plugin install required on iOS).
     @Published private(set) var easyTierEnabled = false
+    @Published private(set) var easyTierRoomUnavailable = false
     @Published private(set) var easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
@@ -206,6 +207,10 @@ final class AppModel: ObservableObject {
     /// Bumped by every paste and every new Add sheet: a late result from an older one is dropped.
     private var pasteSeq = 0
     private let defaults = UserDefaults.standard
+    private let easyTierPreferences = EasyTierRoomPreferences(
+        defaults: .standard, readItem: EasyTierRoomStore.read,
+        writeItem: EasyTierRoomStore.write, removeItem: EasyTierRoomStore.remove
+    )
     @Published private(set) var shortcutCatalog = ShortcutCatalog.load()
     private var hasDeviceSnapshot = false
     private var shortcutForeground = false
@@ -256,13 +261,6 @@ final class AppModel: ObservableObject {
         )
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
-        if let savedCode = defaults.string(forKey: Self.easyTierCodeKey),
-           let decoded = EasyTierRoomCodec.decode(savedCode) {
-            easyTierRoom = decoded
-            easyTierEnabled = defaults.bool(forKey: Self.easyTierEnabledKey)
-        } else {
-            easyTierEnabled = false
-        }
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
         clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
@@ -287,6 +285,7 @@ final class AppModel: ObservableObject {
             feedbackPrefs = decoded
         }
         unlockCredentials = unlockVault.listMeta()
+        loadEasyTierRoom()
         bridge.model = self
         audioPlayer.onMediaServicesReset = { [weak self] in
             guard let self else { return }
@@ -719,6 +718,13 @@ final class AppModel: ObservableObject {
     @MainActor
     func didBecomeActive() {
         endBackgroundTask()
+        if easyTierRoomUnavailable {
+            loadEasyTierRoom()
+            let code = activeEasyTierCode
+            if !code.isEmpty && (initState == .starting || initState == .ready) {
+                io.async { self.bridge.setEasyTier(code) }
+            }
+        }
         // .active also follows a mere .inactive (Control Center, Notification Center), where
         // the host never paused the picture: only a real trip to the background needs recovery.
         let pausedDuration = pictureInPictureBackgroundPolicy.foreground(at: Date())
@@ -868,68 +874,80 @@ final class AppModel: ObservableObject {
 
     // MARK: - Built-in EasyTier
 
-    private static let easyTierEnabledKey = "easytier_enabled"
-    private static let easyTierCodeKey = "easytier_room_code"
+    private func loadEasyTierRoom() {
+        do {
+            if let room = try easyTierPreferences.load() {
+                easyTierRoom = room
+                easyTierEnabled = easyTierPreferences.enabled
+            }
+            easyTierRoomUnavailable = false
+        } catch {
+            easyTierRoomUnavailable = true
+        }
+    }
 
     var activeEasyTierCode: String {
         guard easyTierEnabled, let code = EasyTierRoomCodec.encode(easyTierRoom) else { return "" }
         return code
     }
 
-    func setEasyTierEnabled(_ enabled: Bool) {
-        guard enabled != easyTierEnabled else { return }
-        if enabled {
-            guard let code = EasyTierRoomCodec.encode(easyTierRoom) else {
-                showToast(tr("请先填写房间名称、密码和至少一个有效节点", "Enter a room name, password, and at least one valid node first"))
-                return
-            }
-            easyTierEnabled = true
-            defaults.set(true, forKey: Self.easyTierEnabledKey)
-            defaults.set(code, forKey: Self.easyTierCodeKey)
-            io.async { self.bridge.setEasyTier(code) }
-        } else {
-            easyTierEnabled = false
-            defaults.set(false, forKey: Self.easyTierEnabledKey)
-            io.async { self.bridge.setEasyTier("") }
-        }
+    func disableEasyTier() {
+        easyTierPreferences.enabled = false
+        easyTierEnabled = false
+        io.async { self.bridge.setEasyTier("") }
     }
 
-    @discardableResult
-    func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Bool {
+    func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Feedback {
         let cleaned = EasyTierRoom(
             name: room.name.trimmingCharacters(in: .whitespacesAndNewlines),
             secret: room.secret,
             peers: EasyTierRoomCodec.normalizedPeers(room.peers)
         )
-        guard let code = EasyTierRoomCodec.encode(cleaned) else { return false }
+        guard let code = EasyTierRoomCodec.encode(cleaned) else {
+            return Feedback(ok: false, message: tr("请检查房间名称、密码、节点和房间码长度", "Check the room name, password, nodes, and code length"))
+        }
+        do {
+            try easyTierPreferences.save(code)
+        } catch {
+            return Feedback(ok: false, message: tr("无法安全保存房间码，请解锁设备后重试", "Could not securely save the room code. Unlock the device and try again."))
+        }
+        let nextEnabled = enable ?? easyTierEnabled
+        easyTierPreferences.enabled = nextEnabled
+        easyTierEnabled = nextEnabled
         easyTierRoom = cleaned
-        if let enable { easyTierEnabled = enable }
-        defaults.set(code, forKey: Self.easyTierCodeKey)
-        defaults.set(easyTierEnabled, forKey: Self.easyTierEnabledKey)
+        easyTierRoomUnavailable = false
         let active = easyTierEnabled ? code : ""
         io.async { self.bridge.setEasyTier(active) }
-        return true
+        return Feedback(ok: true, message: easyTierEnabled
+            ? tr("已保存并应用到当前组网", "Saved and applied")
+            : tr("已保存，打开上方开关即可启用", "Saved; turn on the switch above to enable"))
     }
 
     @discardableResult
     func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed),
-              saveEasyTierRoom(decoded, enable: enable) else {
+        guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed) else {
             return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
         }
+        let result = saveEasyTierRoom(decoded, enable: enable)
+        guard result.ok else { return result }
         return Feedback(
             ok: true,
             message: tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
         )
     }
 
-    func clearEasyTierRoom() {
+    func clearEasyTierRoom() -> Feedback {
+        do {
+            try easyTierPreferences.clear()
+        } catch {
+            return Feedback(ok: false, message: tr("无法清除房间码，请解锁设备后重试", "Could not clear the room code. Unlock the device and try again."))
+        }
         easyTierEnabled = false
         easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
-        defaults.set(false, forKey: Self.easyTierEnabledKey)
-        defaults.removeObject(forKey: Self.easyTierCodeKey)
+        easyTierRoomUnavailable = false
         io.async { self.bridge.setEasyTier("") }
+        return Feedback(ok: true, message: tr("已清除房间码", "Room code cleared"))
     }
 
     // MARK: - Network check

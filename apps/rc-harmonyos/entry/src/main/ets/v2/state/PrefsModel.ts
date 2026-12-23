@@ -10,6 +10,7 @@ import {
   TouchMode,
   touchModeFromPref,
 } from '../model/Models';
+import { preservedPrefsFields } from './EasyTierPrefs';
 import { KBM_DEFAULT_PROFILE_ID } from '../input/VirtualKbmModels';
 
 /** Cold-boot preferences store and key shared with EntryAbility.ets. */
@@ -63,8 +64,6 @@ export interface AppPrefsSnapshotInit {
   defaultQuality?: string;
   defaultFps?: number;
   primaryRelayUrl?: string;
-  easyTierCode?: string;
-  easyTierEnabled?: boolean;
   hapticsEnabled?: boolean;
   clipboardSyncEnabled?: boolean;
   nativeMultiTouch?: boolean;
@@ -84,8 +83,6 @@ export class AppPrefsSnapshot {
   readonly defaultQuality: string;
   readonly defaultFps: number;
   readonly primaryRelayUrl: string;
-  readonly easyTierCode: string;
-  readonly easyTierEnabled: boolean;
   readonly hapticsEnabled: boolean;
   readonly clipboardSyncEnabled: boolean;
   readonly nativeMultiTouch: boolean;
@@ -108,8 +105,6 @@ export class AppPrefsSnapshot {
     this.defaultQuality = init !== undefined && init.defaultQuality !== undefined ? init.defaultQuality : 'auto';
     this.defaultFps = init !== undefined && init.defaultFps !== undefined ? init.defaultFps : 60;
     this.primaryRelayUrl = init !== undefined && init.primaryRelayUrl !== undefined ? init.primaryRelayUrl : '';
-    this.easyTierCode = init !== undefined && init.easyTierCode !== undefined ? init.easyTierCode : '';
-    this.easyTierEnabled = init !== undefined && init.easyTierEnabled !== undefined ? init.easyTierEnabled : false;
     this.hapticsEnabled = init !== undefined && init.hapticsEnabled !== undefined ? init.hapticsEnabled : true;
     this.clipboardSyncEnabled = init !== undefined && init.clipboardSyncEnabled !== undefined
       ? init.clipboardSyncEnabled
@@ -140,8 +135,6 @@ export class AppPrefsSnapshot {
       defaultQuality: patch !== undefined && patch.defaultQuality !== undefined ? patch.defaultQuality : this.defaultQuality,
       defaultFps: patch !== undefined && patch.defaultFps !== undefined ? patch.defaultFps : this.defaultFps,
       primaryRelayUrl: patch !== undefined && patch.primaryRelayUrl !== undefined ? patch.primaryRelayUrl : this.primaryRelayUrl,
-      easyTierCode: patch !== undefined && patch.easyTierCode !== undefined ? patch.easyTierCode : this.easyTierCode,
-      easyTierEnabled: patch !== undefined && patch.easyTierEnabled !== undefined ? patch.easyTierEnabled : this.easyTierEnabled,
       hapticsEnabled: patch !== undefined && patch.hapticsEnabled !== undefined ? patch.hapticsEnabled : this.hapticsEnabled,
       clipboardSyncEnabled: patch !== undefined && patch.clipboardSyncEnabled !== undefined
         ? patch.clipboardSyncEnabled
@@ -162,6 +155,7 @@ export class AppPrefsSnapshot {
 export interface ParsedPrefsPayload {
   readonly snapshot: AppPrefsSnapshot;
   readonly rawFields: Map<string, Object>;
+  readonly legacyEasyTierCode?: string;
 }
 
 function readStringField(obj: Record<string, Object>, key: string, fallback: string): string {
@@ -198,7 +192,9 @@ export function parsePrefsJson(raw: string): ParsedPrefsPayload {
     const keys: string[] = Object.keys(obj);
     for (let i = 0; i < keys.length; i++) {
       const k: string = keys[i];
-      rawFields.set(k, obj[k]);
+      if (k !== 'easyTierCode') {
+        rawFields.set(k, obj[k]);
+      }
     }
     const snapshot: AppPrefsSnapshot = new AppPrefsSnapshot({
       themeMode: themeModeFromPref(typeof obj['themeMode'] === 'string' ? obj['themeMode'] as string : null),
@@ -214,8 +210,6 @@ export function parsePrefsJson(raw: string): ParsedPrefsPayload {
       defaultQuality: readStringField(obj, 'defaultQuality', defaults.defaultQuality),
       defaultFps: readNumberField(obj, 'defaultFps', defaults.defaultFps),
       primaryRelayUrl: readStringField(obj, 'primaryRelayUrl', defaults.primaryRelayUrl),
-      easyTierCode: readStringField(obj, 'easyTierCode', defaults.easyTierCode),
-      easyTierEnabled: readBoolField(obj, 'easyTierEnabled', defaults.easyTierEnabled),
       hapticsEnabled: readBoolField(obj, 'hapticsEnabled', defaults.hapticsEnabled),
       clipboardSyncEnabled: readBoolField(obj, 'clipboardSyncEnabled', defaults.clipboardSyncEnabled),
       nativeMultiTouch: readBoolField(obj, 'nativeMultiTouch', defaults.nativeMultiTouch),
@@ -230,7 +224,8 @@ export function parsePrefsJson(raw: string): ParsedPrefsPayload {
         defaults.virtualKbmRiskNoticeAcknowledged,
       ),
     });
-    return { snapshot, rawFields };
+    const legacyEasyTierCode = obj['easyTierCode'];
+    return { snapshot, rawFields, legacyEasyTierCode: typeof legacyEasyTierCode === 'string' ? legacyEasyTierCode : undefined };
   } catch {
     return { snapshot: defaults, rawFields };
   }
@@ -243,13 +238,9 @@ export function parsePrefsJson(raw: string): ParsedPrefsPayload {
 export function serializePrefsJson(
   snapshot: AppPrefsSnapshot,
   preservedFields?: ReadonlyMap<string, Object>,
+  legacyEasyTierCode?: string,
 ): string {
-  const out: Record<string, Object> = {};
-  if (preservedFields !== undefined) {
-    preservedFields.forEach((value: Object, key: string): void => {
-      out[key] = value;
-    });
-  }
+  const out = preservedPrefsFields(preservedFields, legacyEasyTierCode);
   out['themeMode'] = snapshot.themeMode;
   out['language'] = snapshot.language;
   out['deviceName'] = snapshot.deviceName;
@@ -261,8 +252,6 @@ export function serializePrefsJson(
   out['defaultQuality'] = snapshot.defaultQuality;
   out['defaultFps'] = snapshot.defaultFps;
   out['primaryRelayUrl'] = snapshot.primaryRelayUrl;
-  out['easyTierCode'] = snapshot.easyTierCode;
-  out['easyTierEnabled'] = snapshot.easyTierEnabled;
   out['hapticsEnabled'] = snapshot.hapticsEnabled;
   out['clipboardSyncEnabled'] = snapshot.clipboardSyncEnabled;
   out['nativeMultiTouch'] = snapshot.nativeMultiTouch;
