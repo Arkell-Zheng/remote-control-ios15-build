@@ -34,17 +34,14 @@
 
 ## 核心特性
 
-- **高刷高清、跨平台互控**：Windows、macOS 与 Linux（支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字（Windows / Apple Silicon macOS）与无损音质（Windows / macOS 被控静音也能听声音），支持剪贴板共享（Windows / macOS 与 Linux X11 被控支持双向文件剪贴板）、跨屏拉窗、自定义快捷键、一键隐藏（老板键）与跨端可调液态玻璃透明度。Windows 与 macOS 被控均支持虚拟屏（60–240Hz，macOS 为系统内置虚拟屏免装驱动）、多屏独立副窗、已登录锁屏远程解锁与自动解锁；Windows 被控另支持任意比例按屏缩放、游戏鼠标与开机前 / UAC 锁屏控制；macOS 与 Linux 主控支持触控板双指捏合缩放，Linux 桌面端支持主控独立副窗与 `install-unlock-helper` 远程锁屏解锁。
-- **双向文件与文本传输**：Windows / macOS / Linux / Android / iOS / HarmonyOS NEXT 全 6 端支持直传文件与文本（桌面端与 Android / iOS 支持文件夹），支持断点续传、离线队列投递、接收确认/拒收与自定义保存目录；锁屏或撤权时实时中断保护。
-- **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控；Windows 配合虚拟屏另支持物理熄屏模式）。
-- **手机 / 平板导播台**：Android、iOS 与 HarmonyOS NEXT（手机 / 平板 / 2in1）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口，支持触控板 / 直触双模式、悬浮键盘、外接键鼠、隐私屏与远程锁屏解锁（含关闭屏保遮罩）。
-  - **Android**：支持双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、外接游戏鼠标自动锁定、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码与按设备记忆开关，见 [Android 指南](docs/guides/android.md)）。
-  - **iOS / iPadOS**：支持画中画（PiP）、Apple Pencil、原生多点触控（Windows 被控，最多 10 指）、实体蓝牙/USB 手柄直通与震动、iPad 全屏外接鼠标自动锁定、Direct 提交态输入法与 Auto-IME（Windows 被控）、逐屏 DPI 缩放、快捷指令 / Spotlight 恢复工作区与 HEVC 硬解失败自动回退（见 [iOS 指南](docs/guides/ios.md)）。
-  - **HarmonyOS NEXT**：支持虚拟屏刷新率选择（60/90/120/144Hz）、原生多点触控、捏合缩放、手写笔、Direct IME、屏幕虚拟手柄与虚拟键鼠（预设、自定义布局、轮盘、连发、陀螺仪与分享码）。
-- **Xbox 手柄**：Windows 被控支持实体手柄直通（Windows / macOS / Android / iOS 主控）与屏幕虚拟手柄（Android / HarmonyOS NEXT，最多 4 个、带震动）。
-- **原生 AI Agent 与命令行**：一键装好 Skill，Claude Code / Codex 就能跨电脑干两件事——**像人一样直接看屏幕点桌面软件**（Windows / macOS 被控，截屏、识别按钮、点击输入，无需命令行），以及**远程跑命令、传文件**（Win / macOS / Linux 通用）。「我的设备」免确认执行，其他已信任或临时设备在 Windows / macOS 上弹窗确认一次后 10 分钟空闲内免重复确认。
-- **轻量免账号**：Windows 单个约 24 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
-- **弱网稳定，全端内置 EasyTier 组网**：全链路基于 QUIC + BBRv3 端到端加密，手机热点和跨境网络也不容易卡顿；直连不通时，Windows / macOS / Linux 桌面端 / Android 可在**插件**里一键装好 EasyTier，iOS 与 HarmonyOS NEXT 已直接内置在安装包内（免单独下载），填同一个房间名和密码（或扫码）即可跨网连通，支持 `tcp` / `udp` / `ws` / `wss` / `wg` / `quic` 6 种节点协议，也支持自建中转和一键网络诊断。
+- **高刷高清、跨平台互控**：Windows、macOS 与 Linux 三端互控，最高 4K 144 fps、4:4:4 清晰文字与无损音质（静音也能听声音）；支持虚拟屏（60–240Hz）、多屏独立副窗、跨屏拉窗、远程锁屏解锁、剪贴板共享、老板键与自定义液态玻璃主题。
+- **全端手机 / 平板导播台**：Android、iOS 与 HarmonyOS NEXT 均可控三端电脑，实时预览桌面与全部窗口；支持触控板 / 直触 / 原生多点触控、外接键鼠与游戏鼠标，以及画中画、Apple Pencil / 手写笔、虚拟手柄与自定义虚拟键鼠（详见 [Android](docs/guides/android.md) · [iOS](docs/guides/ios.md) 指南）。
+- **隐私屏**：一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（Windows 配合虚拟屏支持物理熄屏）。
+- **双向文件与文本传输**：全 6 端支持直传文件与文本，支持断点续传、离线队列、接收确认与自定义保存目录，锁屏或撤权时实时中断保护。
+- **Xbox 手柄**：支持实体手柄直通（Win / macOS / Android / iOS）与屏幕虚拟手柄（Android / 鸿蒙，最多 4 个、带震动反馈）。
+- **原生 AI Agent 与命令行**：一键装好 Skill，让 Claude Code / Codex 直接**像人一样看屏幕操控桌面软件**（Win / macOS），或**远程跑命令、传文件**（三端桌面通用）。
+- **弱网稳定，全端内置 EasyTier 组网**：基于 QUIC + BBRv3 端到端加密，热点和跨境网络也稳定流畅；直连不通时全 6 端均可直接启用内置 EasyTier 填房间号跨网连通，也支持自建 `rc-relay` 中转与一键网络诊断。
+- **轻量免账号**：Windows 约 24 MB 单文件双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供桌面与无头版本；免注册登录，支持扫码配对。
 
 ---
 
