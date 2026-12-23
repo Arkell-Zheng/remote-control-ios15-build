@@ -420,6 +420,8 @@ pub struct Injector {
     display: Rect,
     /// Mac keys held down (to let go of them in `release_all`).
     keys: Vec<u16>,
+    /// Caps Lock press handled by IOKit (no CGEvent to release).
+    caps_down: bool,
     /// Buttons held: bit 0 left, 1 right, 2 middle, 3 back, 4 forward.
     buttons: u8,
     pos: (f64, f64),
@@ -452,6 +454,7 @@ impl Injector {
             src,
             display,
             keys: Vec::new(),
+            caps_down: false,
             buttons: 0,
             pos: cursor_location(),
             last_click: None,
@@ -685,6 +688,22 @@ impl Injector {
             }
         }
         let was_down = self.keys.contains(&mac);
+        if mac == 0x39 && !was_down {
+            if self.caps_down || !down {
+                self.caps_down = down;
+                return;
+            }
+            if !crate::macsys::can_post_events() { return; }
+            // Choose IOKit or CGEvent on the fresh press; keep its repeat/up on that path.
+            if with_hid_connection(|conn| unsafe {
+                let mut current = false;
+                IOHIDGetModifierLockState(conn, HID_CAPS_LOCK, &mut current) == 0
+                    && IOHIDSetModifierLockState(conn, HID_CAPS_LOCK, !current) == 0
+            }) == Some(true) {
+                self.caps_down = true;
+                return;
+            }
+        }
         if down {
             if !was_down {
                 self.keys.push(mac);
@@ -692,18 +711,13 @@ impl Injector {
         } else {
             self.keys.retain(|&k| k != mac);
         }
-        // Raw Caps Lock CGEvents do not toggle macOS HID lock state; toggle via IOKit on fresh press.
-        if mac == 0x39 && with_hid_connection(|conn| {
-            let mut current = false;
-            let ok = unsafe { IOHIDGetModifierLockState(conn, HID_CAPS_LOCK, &mut current) == 0 };
-            if ok && down && !was_down {
-                unsafe { IOHIDSetModifierLockState(conn, HID_CAPS_LOCK, !current) };
-            }
-            ok
-        }) == Some(true)
-        {
-            return;
+        self.post_key(mac, down);
+        if modifier {
+            self.mod_changed = Some(Instant::now());
         }
+    }
+
+    fn post_key(&self, mac: u16, down: bool) {
         // A modifier's event is a "flags changed" one; its flags say which are held after it.
         let e = unsafe { CGEventCreateKeyboardEvent(self.src, mac, down) };
         if !e.is_null() {
@@ -713,9 +727,6 @@ impl Injector {
             }
         }
         post(e);
-        if modifier {
-            self.mod_changed = Some(Instant::now());
-        }
     }
 
     /// Text from the viewer's input method, typed as Unicode.
@@ -746,10 +757,10 @@ impl Injector {
         if self.magnify_active {
             self.magnify(crate::proto::MAGNIFY_CANCELLED, 0);
         }
-        for k in std::mem::take(&mut self.keys).into_iter().rev() {
-            let e = unsafe { CGEventCreateKeyboardEvent(self.src, k, false) };
-            post(e);
+        while let Some(k) = self.keys.pop() {
+            self.post_key(k, false);
         }
+        self.caps_down = false;
         for b in 0..5u8 {
             if self.buttons & (1 << b) != 0 {
                 self.button(b, false);

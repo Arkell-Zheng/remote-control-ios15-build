@@ -57,13 +57,12 @@ pub(crate) struct Session {
     closed: AtomicBool,
     input_epoch: AtomicU64,
     sh: Arc<PipeShared>,
-    privacy: PrivacyController,
     out: Sampled,
 }
 
 impl Session {
-    pub(crate) fn new(conn: Connection, sh: Arc<PipeShared>, privacy: PrivacyController, out: Sampled) -> Self {
-        Self { conn, sh, privacy, out, closed: AtomicBool::new(false), input_epoch: AtomicU64::new(0) }
+    pub(crate) fn new(conn: Connection, sh: Arc<PipeShared>, _privacy: PrivacyController, out: Sampled) -> Self {
+        Self { conn, sh, out, closed: AtomicBool::new(false), input_epoch: AtomicU64::new(0) }
     }
 
     pub(crate) fn invalidate(&self) {
@@ -87,7 +86,6 @@ impl Session {
             || *s.display.lock().unwrap() != rect
             || s.target_window_changed.load(Ordering::Acquire)
             || self.conn.close_reason().is_some()
-            || self.privacy.is_active()
         {
             return None;
         }
@@ -197,7 +195,6 @@ impl Job {
         self.at.elapsed() < MAX_AGE
             && self.session.upgrade().is_some_and(|s| s.matches(&self.screen))
             && desktop::user_desktop_shown()
-            && !desktop::screen_locked()
     }
 }
 
@@ -397,7 +394,7 @@ fn classify_ax_role(
 }
 
 fn sample(window: u64, end: Instant) -> Option<Sample> {
-    if !crate::macsys::can_post_events() || desktop::screen_locked() || Instant::now() >= end {
+    if !crate::macsys::can_post_events() || !desktop::user_desktop_shown() || Instant::now() >= end {
         return None;
     }
     let fg_pid = frontmost_pid()?;

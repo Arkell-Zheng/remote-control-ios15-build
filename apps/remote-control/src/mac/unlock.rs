@@ -25,9 +25,6 @@ const COOLDOWN_SECS: u64 = 30;
 const LOCKOUT_THRESHOLD: u32 = 3;
 const LOCKOUT_SECS: u64 = 300;
 
-/// CoreGraphics Command modifier flag (`kCGEventFlagMaskCommand`), used for Cmd+A.
-const FLAG_COMMAND: u64 = 0x0010_0000;
-
 /// Volatile-wiping wrapper so plaintext passwords are zeroed on drop even on early return.
 struct WipeString(String);
 
@@ -237,7 +234,6 @@ pub fn try_unlock(peer_id: &str, secret: String, auto: bool, allowed: bool) -> (
 }
 
 mod macos_hid {
-    use super::FLAG_COMMAND;
     use std::{
         ffi::c_void,
         ptr,
@@ -251,10 +247,13 @@ mod macos_hid {
     const K_CG_EVENT_SOURCE_STATE_HID: i32 = 1;
     const K_CG_HID_EVENT_TAP: u32 = 0;
 
-    const KEY_A: u16 = 0x00;
     const KEY_RETURN: u16 = 0x24;
     const KEY_DELETE: u16 = 0x33;
     const KEY_SHIFT: u16 = 0x38;
+
+    /// `kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK` for a real Shift FlagsChanged transition.
+    const FLAG_SHIFT_LEFT: u64 = 0x0002_0000 | 0x0002;
+    const CLEAR_DELETE_TAPS: usize = 64;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -286,8 +285,21 @@ mod macos_hid {
         crate::desktop::lock_state() == crate::desktop::LockState::Locked
     }
 
-    fn tap_key(src: CGEventSourceRef, keycode: u16, flags: u64) {
+    fn tap_key(src: CGEventSourceRef, keycode: u16) {
         for down in [true, false] {
+            unsafe {
+                let e = CGEventCreateKeyboardEvent(src, keycode, down);
+                if !e.is_null() {
+                    CGEventSetFlags(e, 0);
+                    CGEventPost(K_CG_HID_EVENT_TAP, e);
+                    CFRelease(e);
+                }
+            }
+        }
+    }
+
+    fn tap_modifier(src: CGEventSourceRef, keycode: u16, down_flags: u64) {
+        for (down, flags) in [(true, down_flags), (false, 0)] {
             unsafe {
                 let e = CGEventCreateKeyboardEvent(src, keycode, down);
                 if !e.is_null() {
@@ -308,20 +320,25 @@ mod macos_hid {
             }
         }
 
-        // Wake screensaver or focus password field with a harmless modifier tap.
+        // Wake screensaver or focus password field with a real Shift FlagsChanged transition.
         // Avoid Escape: it can re-sleep the display on an empty password field.
-        tap_key(src.0, KEY_SHIFT, 0);
+        tap_modifier(src.0, KEY_SHIFT, FLAG_SHIFT_LEFT);
         std::thread::sleep(Duration::from_millis(150));
 
         // If the host was only in a passwordless screensaver, the wake key already
-        // dismissed it. Never send Cmd+A / Delete into an unlocked desktop.
+        // dismissed it. Never send Delete into an unlocked desktop.
         if !is_screen_locked() {
             return;
         }
 
-        // Clear any leftover input (Cmd+A then Delete).
-        tap_key(src.0, KEY_A, FLAG_COMMAND);
-        tap_key(src.0, KEY_DELETE, 0);
+        // Clear any leftover input with layout-independent plain Delete taps
+        // (avoids Cmd+A's ANSI 0x00 -> Cmd+Q on AZERTY and avoids modifier leakage).
+        for _ in 0..CLEAR_DELETE_TAPS {
+            if !is_screen_locked() {
+                return;
+            }
+            tap_key(src.0, KEY_DELETE);
+        }
         std::thread::sleep(Duration::from_millis(80));
 
         // Type each validated Unicode scalar via CoreGraphics Unicode injection.
@@ -354,7 +371,7 @@ mod macos_hid {
             return;
         }
         // Submit password.
-        tap_key(src.0, KEY_RETURN, 0);
+        tap_key(src.0, KEY_RETURN);
     }
 }
 

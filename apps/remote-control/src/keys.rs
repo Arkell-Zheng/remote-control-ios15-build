@@ -285,7 +285,6 @@ impl KeyRouter {
                 && let Some(mtm) = objc2::MainThreadMarker::new()
                 && let Some(ev) = NSApplication::sharedApplication(mtm).currentEvent()
                 && ev.r#type() == NSEventType::FlagsChanged
-                && matches!(ev.keyCode(), 0x36 | 0x37)
                 && !ev.modifierFlags().contains(NSEventModifierFlags::Command)
             {
                 let focused = crate::window::STATE.get().is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Relaxed));

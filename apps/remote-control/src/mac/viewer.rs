@@ -853,13 +853,17 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
-            let mods = local_mods(ev);
-            if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
-                false // Leave AppKit menu equivalents available.
+            if !self.window().is_some_and(|win| self.has_keyboard_focus(&win)) {
+                false
             } else {
-                // ⌘ shortcuts go to the host, not to the menus.
-                self.key(ev, true);
-                true
+                let mods = local_mods(ev);
+                if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+                    false // Leave AppKit menu equivalents available.
+                } else {
+                    // ⌘ shortcuts go to the host, not to the menus.
+                    self.key(ev, true);
+                    true
+                }
             }
         }
 
@@ -1031,6 +1035,11 @@ impl PictureView {
         if let Some(p) = point { marker.setPosition(p); }
         marker.setHidden(point.is_none());
         CATransaction::commit();
+    }
+
+    fn has_keyboard_focus(&self, win: &NSWindow) -> bool {
+        win.isKeyWindow() && win.attachedSheet().is_none()
+            && win.firstResponder().is_some_and(|r| std::ptr::eq(&*r, self as &NSResponder))
     }
 
     fn key(&self, ev: &NSEvent, down: bool) {
@@ -2733,6 +2742,21 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     app_item.setSubmenu(Some(&app_menu));
     bar.addItem(&app_item);
 
+    let edit_title = tr("编辑", "Edit");
+    let edit_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(edit_title));
+    edit_menu.addItem(&item(mtm, tr("撤销", "Undo"), Some(sel!(undo:)), "z", None));
+    let redo = item(mtm, tr("重做", "Redo"), Some(sel!(redo:)), "z", None);
+    redo.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    edit_menu.addItem(&redo);
+    edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    edit_menu.addItem(&item(mtm, tr("剪切", "Cut"), Some(sel!(cut:)), "x", None));
+    edit_menu.addItem(&item(mtm, tr("复制", "Copy"), Some(sel!(copy:)), "c", None));
+    edit_menu.addItem(&item(mtm, tr("粘贴", "Paste"), Some(sel!(paste:)), "v", None));
+    edit_menu.addItem(&item(mtm, tr("全选", "Select All"), Some(sel!(selectAll:)), "a", None));
+    let edit_item = item(mtm, edit_title, None, "", None);
+    edit_item.setSubmenu(Some(&edit_menu));
+    bar.addItem(&edit_item);
+
     let panels: &[Panel] = if window::detached() {
         &[Panel::Displays, Panel::Picture]
     } else {
@@ -3640,7 +3664,16 @@ pub fn run_loop() {
                 let until = NSDate::distantFuture();
                 let mode = unsafe { NSDefaultRunLoopMode };
                 if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
-                    app.sendEvent(&ev);
+                    if ev.r#type() == NSEventType::KeyUp && ev.modifierFlags().contains(NSEventModifierFlags::Command)
+                        && !CLOSED.load(Ordering::SeqCst)
+                        && let Some((win, view)) = UI.with_borrow(|slot| slot.as_ref().map(|ui| (ui.window.clone(), ui.view.clone())))
+                        && (ev.windowNumber() == 0 || ev.windowNumber() == win.windowNumber())
+                        && view.has_keyboard_focus(&win)
+                    {
+                        view.keyUp(&ev);
+                    } else {
+                        app.sendEvent(&ev);
+                    }
                 }
             }
             // Disarm before draining flags; a concurrent producer then either
