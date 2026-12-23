@@ -366,7 +366,7 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 // ---- Serving: the side that copied ----
 
-fn serve_budget(bytes: u64) -> Duration {
+pub(crate) fn serve_budget(bytes: u64) -> Duration {
     const MIN_SERVE_RATE: u64 = 64 * 1024;
     // Bound slow-loris trickles without cutting off large files on slow links.
     // READ_TIMEOUT still catches individual stalls in 30 seconds. Cap extreme
@@ -564,6 +564,7 @@ where
                 return Err(err);
             }
         };
+        let deadline = start + serve_budget(size);
         let mut reply = [0u8; 9];
         reply[1..].copy_from_slice(&size.to_be_bytes());
         linux_step(deadline, &permit_ok, &mut revoked, send.write_all(&reply)).await?;

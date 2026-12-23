@@ -356,6 +356,8 @@ const MAX_BYTES: u64 = 1 << 30;
 const MAX_STAGES: usize = 256;
 const TOTAL_STAGING_BYTES: u64 = 4 << 30;
 
+fn transfer_budget(bytes: u64) -> Duration { TRANSFER_TTL.max(clipfiles::serve_budget(bytes)) }
+
 fn stage_name(s: &str) -> bool {
     s.split_once('-').is_some_and(|(p, n)| p.parse::<u32>().is_ok() && n.parse::<u64>().is_ok()
         && !p.starts_with('+') && !n.starts_with('+'))
@@ -565,8 +567,8 @@ fn notify_sync_failure(stopping: Option<&Arc<AtomicBool>>) {
             let _permit = permit; // Also releases the gate on thread creation failure or unwind.
             if stopping.is_some_and(|s| s.load(Ordering::Acquire)) { return; }
             let script = crate::i18n::tr(
-                r#"display notification "远程复制的文件没能同步到这台 Mac，请重试或改用文件传输。" with title "Remote Control""#,
-                r#"display notification "Copied files from the remote device could not sync to this Mac. Try again or use file transfer." with title "Remote Control""#,
+                r#"display notification "远程复制的文件没能同步到这台 Mac。请在发送端重新复制，或改用文件传输。" with title "Remote Control""#,
+                r#"display notification "Copied files from the remote device could not sync to this Mac. Copy again on the remote device, or use File Transfer." with title "Remote Control""#,
             );
             if !std::process::Command::new("/usr/bin/osascript").args(["-e", script]).status().is_ok_and(|s| s.success()) {
                 log!("clipboard: local notification unavailable");
@@ -653,13 +655,14 @@ fn start_or_queue<'a, T, P>(
 }
 
 impl Pending {
-    fn start(r: Remote, bytes: u64, permit: tokio::sync::SemaphorePermit<'static>) -> Result<Self> {
+    fn start(r: Remote, bytes: u64, permit: tokio::sync::SemaphorePermit<'static>) -> Result<(Instant, Self)> {
+        let until = Instant::now() + transfer_budget(bytes);
         let (stop, mut cancel) = tokio::sync::watch::channel(false);
         let (tx, done) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("clipboard-prefetch".into()).spawn(move || {
             let mut stage = None;
             let result = (|| -> Result<Vec<PathBuf>> {
-                let deadline = tokio::time::Instant::now() + TRANSFER_TTL;
+                let deadline = tokio::time::Instant::from_std(until);
                 let stage = stage.insert(Stage::create(&paste_root(), bytes)?);
                 let mut paths = Vec::new();
                 for (i, e) in r.entries.iter().enumerate() {
@@ -682,7 +685,7 @@ impl Pending {
             let result = result.map(|paths| Prepared { stage: stage.take().unwrap(), paths });
             let _ = tx.send(result);
         })?;
-        Ok(Self { done, stop })
+        Ok((until, Self { done, stop }))
     }
 }
 
@@ -792,8 +795,8 @@ impl Clipboard {
                                 &SLOTS,
                                 |r, bytes, permit| Pending::start(r, bytes, permit),
                             ) {
-                                Ok(Some((count, p))) => {
-                                    held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
+                                Ok(Some((count, (until, p)))) => {
+                                    held = Some(Offer { count, until, phase: Phase::Loading(p) });
                                 }
                                 Ok(None) => log!("clipboard: workers busy, queued latest file offer"),
                                 Err(e) => {
@@ -825,8 +828,8 @@ impl Clipboard {
                             &SLOTS,
                             |r, bytes, permit| Pending::start(r, bytes, permit),
                         ) {
-                            Ok(Some((count, p))) => {
-                                held = Some(Offer { count, until: Instant::now() + TRANSFER_TTL, phase: Phase::Loading(p) });
+                            Ok(Some((count, (until, p)))) => {
+                                held = Some(Offer { count, until, phase: Phase::Loading(p) });
                             }
                             Ok(None) => {}
                             Err(e) => {
@@ -923,6 +926,12 @@ pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
 mod paste_tests {
     use super::*;
     use std::future::pending;
+
+    #[test]
+    fn transfer_budget_keeps_ten_minute_floor_and_scales_for_large_offers() {
+        assert_eq!(transfer_budget(1 << 20), Duration::from_secs(600));
+        assert_eq!(transfer_budget(1 << 30), Duration::from_secs(16_384));
+    }
 
     #[tokio::test]
     async fn pending_read_stops_on_cancel_close_or_deadline() {
