@@ -139,12 +139,17 @@ fn b64_decode(s: &str) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+    dpapi_protect_with(plain, ENTROPY)
+}
+
+#[cfg(windows)]
+pub(crate) fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut input = plain.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(input.len()).context("secret too large")?,
         pbData: input.as_mut_ptr(),
     };
-    let mut entropy = ENTROPY.to_vec();
+    let mut entropy = entropy_bytes.to_vec();
     let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy.len() as u32,
         pbData: entropy.as_mut_ptr(),
@@ -174,12 +179,17 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    dpapi_unprotect_with(cipher, ENTROPY)
+}
+
+#[cfg(windows)]
+pub(crate) fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut input = cipher.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(input.len()).context("ciphertext too large")?,
         pbData: input.as_mut_ptr(),
     };
-    let mut entropy = ENTROPY.to_vec();
+    let mut entropy = entropy_bytes.to_vec();
     let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy.len() as u32,
         pbData: entropy.as_mut_ptr(),
@@ -208,7 +218,7 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
-mod mac_keychain {
+pub(crate) mod mac_keychain {
     use super::*;
     use std::ffi::c_void;
 
@@ -323,8 +333,12 @@ mod mac_keychain {
     }
 
     pub(super) fn set(host_id: &str, secret: &[u8]) -> Result<()> {
-        let service_cf = cf_string(SERVICE)?;
-        let account_cf = cf_string(host_id)?;
+        set_for_service(SERVICE, host_id, secret)
+    }
+
+    pub(crate) fn set_for_service(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        let service_cf = cf_string(service)?;
+        let account_cf = cf_string(account)?;
         let data_cf = cf_data(secret)?;
 
         // Bind to this Mac only when unlocked and disable iCloud Keychain sync.
@@ -368,8 +382,12 @@ mod mac_keychain {
     }
 
     pub(super) fn get(host_id: &str) -> Result<Option<Vec<u8>>> {
-        let service_cf = cf_string(SERVICE)?;
-        let account_cf = cf_string(host_id)?;
+        get_for_service(SERVICE, host_id)
+    }
+
+    pub(crate) fn get_for_service(service: &str, account: &str) -> Result<Option<Vec<u8>>> {
+        let service_cf = cf_string(service)?;
+        let account_cf = cf_string(account)?;
         let query_keys = unsafe {
             [
                 kSecClass,

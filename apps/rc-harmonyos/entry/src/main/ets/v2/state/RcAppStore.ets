@@ -70,6 +70,8 @@ import type {
 } from '../ui/FileActions';
 import { stringsFor } from '../ui/AppStrings';
 import { appPrefsStore } from './AppPrefs';
+import { restoreRoomCode } from './EasyTierPrefs';
+import { openRoomCode, sealRoomCode } from './EasyTierVault';
 import type { AppPrefsSnapshot } from './PrefsModel';
 import { ClipboardPayload } from './ClipboardSyncLogic';
 import { ClipboardSyncManager } from './ClipboardSyncManager';
@@ -498,6 +500,8 @@ export class RcAppStore {
 
   // ---- Internal runtime state ----
   private initialized: boolean = false;
+  private savedRoomCode: string = '';
+  private easyTierWork: Promise<boolean> = Promise.resolve(true);
   private activeSessionToken: number = 0;
   private nextSessionToken: number = 1;
   private sessionGeneration: number = 0;
@@ -646,15 +650,7 @@ export class RcAppStore {
     this.quality = new QualityPrefs({ showStatsHud: snap.showStatsHud });
     this.feedbackPrefs = appPrefsStore.loadFeedbackPrefs();
     this.unlockVaultMeta = UnlockVault.listMeta(ctx);
-    const initialRoom: EasyTierRoom | null = snap.easyTierCode.length > 0
-      ? parseEasyTierCode(snap.easyTierCode)
-      : null;
-    this.easyTier = new EasyTierState({
-      installed: true,
-      enabled: initialRoom !== null && snap.easyTierEnabled,
-      room: initialRoom,
-      error: null,
-    });
+    this.easyTier = new EasyTierState({ installed: true });
 
     this.initKbmStore(ctx, snap);
     this.initControllers(ctx);
@@ -684,14 +680,12 @@ export class RcAppStore {
         RcNative.setLanguage(windowEnv.effectiveLang);
         RcNative.setHevcSupported(RcNative.hasHevcHwDecoder());
         RcNative.setAudioEnabled(true);
-        if (this.easyTier.installed && snap.easyTierEnabled && snap.easyTierCode.length > 0) {
-          RcNative.setEasyTier(snap.easyTierCode);
-        }
       }
     } catch (e) {
       this.initError = String(e);
       hilog.error(LOG_DOMAIN, LOG_TAG, 'RcNative.init threw: %{public}s', this.initError);
     }
+    this.easyTierWork = this.restoreEasyTier();
   }
 
   private initKbmStore(ctx: common.UIAbilityContext | undefined, snap: AppPrefsSnapshot): void {
@@ -1513,72 +1507,77 @@ export class RcAppStore {
     RcNative.removeOwnRelay(url);
   }
 
-  setEasyTier(code: string, enabled: boolean): boolean {
-    const effectiveCode: string = code.length > 0 ? code : appPrefsStore.get().easyTierCode;
-    const parsedRoom: EasyTierRoom | null = effectiveCode.length > 0
-      ? parseEasyTierCode(effectiveCode)
-      : this.easyTier.room;
-    if (enabled && parsedRoom === null) {
-      this.easyTier = new EasyTierState({
-        installed: true,
-        enabled: false,
-        op: this.easyTier.op,
-        room: this.easyTier.room,
-        error: stringsFor(windowEnv.effectiveLang).isEn ? 'Invalid EasyTier room code.' : '无效的 EasyTier 房间码',
-      });
+  private async restoreEasyTier(): Promise<boolean> {
+    try {
+      const code = await restoreRoomCode(appPrefsStore, sealRoomCode, openRoomCode,
+        (value: string): boolean => parseEasyTierCode(value) !== null);
+      this.savedRoomCode = code;
+      const enabled = code.length > 0 && appPrefsStore.readRoomPrefs().enabled && this.initError === null;
+      const applied = !enabled || this.applyNativeRoom(code);
+      this.easyTier = new EasyTierState({ installed: true, enabled: enabled && applied, room: parseEasyTierCode(code) });
+      if (!applied) {
+        return this.easyTierFailure(false);
+      }
+      return true;
+    } catch {
+      return this.easyTierFailure(true);
+    }
+  }
+
+  private applyNativeRoom(code: string): boolean {
+    try {
+      return RcNative.setEasyTier(code);
+    } catch {
       return false;
     }
-    const ok: boolean = RcNative.setEasyTier(enabled ? effectiveCode : '');
+  }
+
+  private easyTierFailure(storage: boolean): boolean {
+    const en = stringsFor(windowEnv.effectiveLang).isEn;
+    const message = storage
+      ? (en ? 'EasyTier secure storage is unavailable.' : 'EasyTier 安全存储不可用')
+      : (en ? 'EasyTier settings were saved but could not be applied.' : 'EasyTier 配置已保存，但未能生效');
+    this.showToast(message);
+    return false;
+  }
+
+  setEasyTier(code: string, enabled: boolean): Promise<boolean> {
+    // A single FIFO covers restore, import, save and toggle, including their flushes.
+    this.easyTierWork = this.easyTierWork.then(() => this.applyEasyTier(code.trim(), enabled));
+    return this.easyTierWork;
+  }
+
+  private async applyEasyTier(code: string, enabled: boolean): Promise<boolean> {
+    const effectiveCode = code || this.savedRoomCode;
+    const room = parseEasyTierCode(effectiveCode);
+    if ((code || enabled) && room === null) {
+      return false;
+    }
+    try {
+      let encrypted: string | undefined = undefined;
+      if (code && code !== this.savedRoomCode) {
+        encrypted = await sealRoomCode(code);
+      }
+      await appPrefsStore.writeRoomPrefs(encrypted, enabled, encrypted !== undefined);
+    } catch {
+      return this.easyTierFailure(true);
+    }
+    this.savedRoomCode = effectiveCode;
+    const ok = this.applyNativeRoom(enabled ? effectiveCode : '');
     if (!ok) {
-      this.easyTier = new EasyTierState({
-        installed: true,
-        enabled: this.easyTier.enabled,
-        op: this.easyTier.op,
-        room: this.easyTier.room,
-        error: stringsFor(windowEnv.effectiveLang).isEn ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败',
-      });
-      return false;
+      this.easyTier = new EasyTierState({ installed: true, enabled: enabled ? false : this.easyTier.enabled, room });
+      return this.easyTierFailure(false);
     }
-    appPrefsStore.setEasyTier(effectiveCode, enabled);
-    this.easyTier = new EasyTierState({
-      installed: true,
-      enabled,
-      op: this.easyTier.op,
-      room: parsedRoom,
-      error: null,
-    });
+    this.easyTier = new EasyTierState({ installed: true, enabled, room });
     return true;
   }
 
-  saveEasyTierRoom(name: string, secret: string, peers: string[], enabled: boolean): boolean {
-    const cleanName: string = name.trim();
-    const cleanPeers: string[] = normalizeEasyTierPeers(peers);
-    if (cleanName.length === 0 || secret.length === 0 || !areValidEasyTierPeers(cleanPeers)) {
-      return false;
-    }
-    const room: EasyTierRoom = new EasyTierRoom(cleanName, secret, cleanPeers);
-    const code: string = encodeEasyTierRoom(room);
-    const ok: boolean = RcNative.setEasyTier(enabled ? code : '');
-    if (!ok) {
-      this.easyTier = new EasyTierState({
-        installed: true,
-        enabled: this.easyTier.enabled,
-        op: this.easyTier.op,
-        room: this.easyTier.room,
-        error: stringsFor(windowEnv.effectiveLang).isEn ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败',
-      });
-      return false;
-    }
-    appPrefsStore.setEasyTier(code, enabled);
-    this.easyTier = new EasyTierState({
-      installed: true,
-      enabled,
-      op: this.easyTier.op,
-      room,
-      error: null,
-    });
-    return true;
+  saveEasyTierRoom(name: string, secret: string, peers: string[], enabled: boolean): Promise<boolean> {
+    const room = new EasyTierRoom(name.trim(), secret, peers);
+    return this.setEasyTier(encodeEasyTierRoom(room), enabled);
   }
+
+
 
   async runNetworkDiagnosis(netInfoJson?: string): Promise<void> {
     this.networkCheck = NETWORK_CHECK_RUNNING;

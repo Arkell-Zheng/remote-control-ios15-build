@@ -1227,8 +1227,8 @@ export struct DevicesScreen {
                 LiquidRowPillButton({
                   text: this.store.easyTier.enabled ? this.strings.fsStateOff : this.strings.fsStateOn,
                   primary: !this.store.easyTier.enabled,
-                  onAction: () => {
-                    this.store.setEasyTier('', !this.store.easyTier.enabled);
+                  onAction: async () => {
+                    await this.store.setEasyTier('', !this.store.easyTier.enabled);
                   },
                   onHaptic: () => this.onHaptic(),
                 })

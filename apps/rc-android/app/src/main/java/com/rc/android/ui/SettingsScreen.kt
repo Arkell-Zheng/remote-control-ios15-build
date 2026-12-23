@@ -1172,12 +1172,12 @@ private fun EasyTierPluginItem(
 
     var expanded by remember { mutableStateOf(false) }
     var advancedSheetOpen by remember { mutableStateOf(false) }
-    var showPassword by remember { mutableStateOf(false) }
+    var showPassword by remember(state.installed) { mutableStateOf(false) }
     var wasInstalling by remember { mutableStateOf(false) }
 
-    var name by remember(state.room) { mutableStateOf(state.room?.name.orEmpty()) }
-    var secret by remember(state.room) { mutableStateOf(state.room?.password.orEmpty()) }
-    var selectedPublic by remember(state.room) {
+    var name by remember(state.installed, state.room) { mutableStateOf(state.room?.name.orEmpty()) }
+    var secret by remember(state.installed, state.room) { mutableStateOf(state.room?.password.orEmpty()) }
+    var selectedPublic by remember(state.installed, state.room) {
         val saved = state.room?.peers
         mutableStateOf(
             if (saved == null) {
@@ -1187,7 +1187,7 @@ private fun EasyTierPluginItem(
             },
         )
     }
-    var customPeers by remember(state.room) {
+    var customPeers by remember(state.installed, state.room) {
         val presetUrls = EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
         mutableStateOf(
             state.room?.peers.orEmpty().filterNot { it in presetUrls }.joinToString("\n"),
@@ -1311,17 +1311,19 @@ private fun EasyTierPluginItem(
                                         formError = null
                                         customPeerError = null
                                     } else {
+                                        expanded = true
                                         formError = if (en) {
-                                            "Invalid room name, password, or peer address."
+                                            "Could not save or apply the room settings."
                                         } else {
-                                            "房间名、密码或节点地址无效"
+                                            "无法保存或应用房间设置"
                                         }
                                     }
                                 }
                             }
                         } else {
                             val ok = onSave(buildRoom(), false)
-                            if (ok) formError = null
+                            if (!ok) expanded = true
+                            formError = if (ok) null else if (en) "Could not turn off EasyTier." else "无法停用 EasyTier。"
                         }
                     },
                 )

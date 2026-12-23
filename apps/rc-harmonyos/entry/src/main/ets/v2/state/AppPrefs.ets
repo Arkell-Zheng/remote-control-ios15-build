@@ -25,6 +25,7 @@ import {
   serializePrefsJson,
   SETTINGS_PREFS_STORE,
 } from './PrefsModel';
+import type { EasyTierRecord, EasyTierStorage } from './EasyTierPrefs';
 import type { AppPrefsSnapshotInit } from './PrefsModel';
 
 const LOG_DOMAIN: number = 0x0000;
@@ -35,14 +36,14 @@ const LOG_TAG: string = 'AppPrefs';
  * Preserves EntryAbility's cold-boot schema (`rc_app_prefs` / `prefs_json` with
  * `themeMode` and `language`) and merges updates without clobbering sibling fields.
  */
-export class AppPrefsStore {
+export class AppPrefsStore implements EasyTierStorage {
   private mainStore: preferences.Preferences | undefined = undefined;
   private qualityStore: preferences.Preferences | undefined = undefined;
   private feedbackStore: preferences.Preferences | undefined = undefined;
   private settingsStore: preferences.Preferences | undefined = undefined;
 
   private cached: AppPrefsSnapshot = new AppPrefsSnapshot();
-  private preservedFields: Map<string, Object> = new Map<string, Object>();
+  private mainWrites: Promise<void> = Promise.resolve();
 
   async init(context?: common.UIAbilityContext): Promise<void> {
     const ctx: common.UIAbilityContext | undefined = context ?? getActiveAbilityContext();
@@ -122,37 +123,65 @@ export class AppPrefsStore {
       if (typeof raw === 'string' && raw.length > 0) {
         const parsed: ParsedPrefsPayload = parsePrefsJson(raw);
         this.cached = parsed.snapshot;
-        this.preservedFields = new Map<string, Object>(parsed.rawFields);
       }
     } catch {
       hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to read prefs_json.');
     }
   }
 
-  private persistMain(): void {
-    const store: preferences.Preferences | undefined = this.ensureMainStore();
+  private main(): preferences.Preferences {
+    const store = this.ensureMainStore();
     if (!store) {
-      return;
+      throw new Error('Preferences unavailable');
     }
+    return store;
+  }
+
+  readRoomPrefs(): EasyTierRecord {
+    const raw = this.main().getSync(PREFS_KEY_JSON, '');
+    const parsed = parsePrefsJson(raw as string);
+    const value = parsed.rawFields.get('easyTierCodeEnc');
+    if (value !== undefined && typeof value !== 'string') {
+      throw new Error('Invalid EasyTier ciphertext');
+    }
+    return {
+      encrypted: value === undefined ? '' : value as string,
+      legacy: parsed.legacyEasyTierCode,
+      enabled: parsed.rawFields.get('easyTierEnabled') === true,
+    };
+  }
+
+  writeRoomPrefs(encrypted: string | undefined, enabled: boolean | undefined, removeLegacy: boolean): Promise<void> {
+    const write = this.mainWrites.then(() => this.commitMain(encrypted, enabled, removeLegacy));
+    this.mainWrites = write.catch(() => {});
+    return write;
+  }
+
+  private async commitMain(encrypted: string | undefined, enabled: boolean | undefined, removeLegacy: boolean): Promise<void> {
+    const store = this.main();
+    const before = store.getSync(PREFS_KEY_JSON, '');
+    const current = parsePrefsJson(before as string);
+    if (encrypted !== undefined) {
+      current.rawFields.set('easyTierCodeEnc', encrypted);
+    }
+    if (enabled !== undefined) {
+      current.rawFields.set('easyTierEnabled', enabled);
+    }
+    const next = serializePrefsJson(this.cached, current.rawFields, removeLegacy ? undefined : current.legacyEasyTierCode);
+    store.putSync(PREFS_KEY_JSON, next);
     try {
-      // Refresh preserved fields from disk in case another module updated prefs_json.
-      const existingRaw: preferences.ValueType = store.getSync(PREFS_KEY_JSON, '');
-      if (typeof existingRaw === 'string' && existingRaw.length > 0) {
-        const diskParsed: ParsedPrefsPayload = parsePrefsJson(existingRaw);
-        diskParsed.rawFields.forEach((value: Object, key: string): void => {
-          if (!this.preservedFields.has(key)) {
-            this.preservedFields.set(key, value);
-          }
-        });
-      }
-      const jsonText: string = serializePrefsJson(this.cached, this.preservedFields);
-      store.putSync(PREFS_KEY_JSON, jsonText);
-      store.flush().catch(() => {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to flush main preferences.');
-      });
-    } catch {
-      hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to persist main preferences.');
+      await store.flush();
+    } catch (err) {
+      // A failed flush leaves putSync visible in memory. Do not let a later save commit it.
+      store.putSync(PREFS_KEY_JSON, before);
+      throw err as Error;
     }
+  }
+
+  private persistMain(): void {
+    this.writeRoomPrefs(undefined, undefined, false).catch(() => {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to persist main preferences.');
+    });
   }
 
   get(): AppPrefsSnapshot {
@@ -209,10 +238,6 @@ export class AppPrefsStore {
 
   setNativeMultiTouch(enabled: boolean): void {
     this.update({ nativeMultiTouch: enabled });
-  }
-
-  setEasyTier(code: string, enabled: boolean): void {
-    this.update({ easyTierCode: code, easyTierEnabled: enabled });
   }
 
   setVirtualKbmActiveProfileId(profileId: string): void {

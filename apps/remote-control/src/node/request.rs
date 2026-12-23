@@ -269,14 +269,36 @@ impl Node {
                 };
             }
             #[cfg(feature = "desktop")]
+            "easytier-room" => {
+                let r = match f.as_slice() {
+                    ["easytier-room"] => self
+                        .sh
+                        .easytier
+                        .room_summary()
+                        .and_then(|s| Ok(serde_json::to_string(&s)?)),
+                    ["easytier-room", "qr"] => self.sh.easytier.room_qr_code(),
+                    _ => Err(anyhow!("无效请求")),
+                };
+                return match r {
+                    Ok(payload) => format!("ok\t{payload}"),
+                    Err(e) => format!("err\t{e}"),
+                };
+            }
+            #[cfg(feature = "desktop")]
             "easytier-install" | "easytier-remove" | "easytier-save" => {
                 let r = match f[0] {
-                    "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
-                        .and_then(|p| serde_json::from_str::<crate::plugin_easytier::Room>(p).ok())
-                        .ok_or_else(|| anyhow!("房间设置无效")).and_then(|room| self.sh.easytier.configure(room)),
+                    "easytier-save" => f
+                        .get(1)
+                        .filter(|p| p.len() <= 8192)
+                        .and_then(|p| serde_json::from_str::<crate::plugin_easytier::RoomSave>(p).ok())
+                        .ok_or_else(|| anyhow!("房间设置无效"))
+                        .and_then(|save| self.sh.easytier.configure(save)),
                     cmd => self.sh.easytier.manage(cmd == "easytier-install"),
                 };
-                return match r { Ok(()) => "ok\t".into(), Err(e) => format!("err\t{e}") };
+                return match r {
+                    Ok(()) => "ok\t".into(),
+                    Err(e) => format!("err\t{e}"),
+                };
             }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             "ipc-version" if f.len() == 1 => return format!("ok\t{}", Self::LOCAL_IPC_VERSION),

@@ -60,10 +60,34 @@ const EXE: &str = "rc-easytier.exe";
 #[cfg(unix)]
 const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
-// Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only
-// (so a non-elevated lobby can display saved room settings without being able to tamper).
+// Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only.
 #[cfg(windows)]
 const PRIVILEGED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+// Protected DACL for the leaf secrets directory: SYSTEM and Administrators only.
+#[cfg(windows)]
+const SECRET_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+#[cfg(windows)]
+const DPAPI_ENTROPY: &[u8] = b"remote-control:easytier-room:v1";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "com.remote-control.easytier";
+
+fn wipe_bytes(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    buf.clear();
+}
+
+pub(crate) fn wipe_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut().iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
 
 #[cfg(windows)]
 struct LocalSd(PSECURITY_DESCRIPTOR);
@@ -211,23 +235,22 @@ fn check_privileged_owner(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
-    let base = program_data_base()?;
+fn ensure_acl_dirs(mut cur: PathBuf, parts: &[&str], sddl: &str, create: bool) -> Result<PathBuf> {
     let mut raw_sd = PSECURITY_DESCRIPTOR::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let _sd_guard = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(PRIVILEGED_DIR_SDDL),
+            &HSTRING::from(sddl),
             SDDL_REVISION_1,
             &mut raw_sd,
             None,
         )
-        .context("构造插件目录安全描述符失败")?;
+        .context("构造目录安全描述符失败")?;
         let guard = LocalSd(raw_sd);
         let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
         GetSecurityDescriptorDacl(raw_sd, &mut present, &mut dacl, &mut defaulted)
-            .context("读取插件目录 DACL 失败")?;
-        ensure!(present.as_bool() && !dacl.is_null(), "插件目录 DACL 无效");
+            .context("读取目录 DACL 失败")?;
+        ensure!(present.as_bool() && !dacl.is_null(), "目录 DACL 无效");
         guard
     };
     let sa = SECURITY_ATTRIBUTES {
@@ -235,8 +258,7 @@ fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
         lpSecurityDescriptor: raw_sd.0,
         bInheritHandle: false.into(),
     };
-    let mut cur = base;
-    for part in ["RemoteControl", "plugins", "easytier"] {
+    for part in parts {
         cur.push(part);
         let wcur = HSTRING::from(cur.as_os_str());
         if cur.symlink_metadata().is_ok() {
@@ -255,22 +277,31 @@ fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
                         None,
                     )
                 };
-                ensure!(err.is_ok(), "锁定插件目录权限失败");
+                ensure!(err.is_ok(), "锁定目录权限失败");
             }
         } else if create {
-            let res = unsafe { CreateDirectoryW(&wcur, Some(&sa)) };
-            if let Err(e) = res {
+            if let Err(e) = unsafe { CreateDirectoryW(&wcur, Some(&sa)) } {
                 if e.code() == ERROR_ALREADY_EXISTS.to_hresult() {
                     check_not_reparse(&cur)?;
                     ensure!(fs::symlink_metadata(&cur)?.is_dir(), "插件目录路径不是文件夹");
                     check_privileged_owner(&cur)?;
                 } else {
-                    return Err(e).context("创建受保护插件目录失败");
+                    return Err(e).context("创建受保护目录失败");
                 }
             }
         }
     }
     Ok(cur)
+}
+
+#[cfg(windows)]
+fn ensure_privileged_dir(create: bool) -> Result<PathBuf> {
+    ensure_acl_dirs(
+        program_data_base()?,
+        &["RemoteControl", "plugins", "easytier"],
+        PRIVILEGED_DIR_SDDL,
+        create,
+    )
 }
 
 #[cfg(windows)]
@@ -285,13 +316,19 @@ fn ensure_dir(dir: &Path, privileged: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn room_dir(service: bool) -> Result<PathBuf> {
-    if service || is_privileged()? { program_data_dir() } else { user_local_dir() }
+fn ensure_secret_dir(dir: &Path, privileged: bool) -> Result<PathBuf> {
+    if privileged {
+        ensure_acl_dirs(dir.to_path_buf(), &["secrets"], SECRET_DIR_SDDL, true)
+    } else {
+        let sdir = dir.join("secrets");
+        fs::create_dir_all(&sdir)?;
+        Ok(sdir)
+    }
 }
 
-#[cfg(unix)]
-fn room_dir(_service: bool) -> Result<PathBuf> {
-    user_local_dir()
+#[cfg(windows)]
+fn secret_path(dir: &Path, me: EndpointId) -> PathBuf {
+    dir.join("secrets").join(format!("room-{me}.bin"))
 }
 
 #[cfg(unix)]
@@ -417,6 +454,25 @@ pub(crate) struct Room {
     pub room_secret: String,
     pub peers: Vec<String>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RoomSummary {
+    pub enabled: bool,
+    pub room_name: String,
+    pub peers: Vec<String>,
+    pub has_secret: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomSave {
+    pub enabled: bool,
+    pub room_name: String,
+    pub peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_secret: Option<String>,
+}
+
 impl Default for Room {
     fn default() -> Self {
         Self {
@@ -427,25 +483,237 @@ impl Default for Room {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod linux_secret_service {
+    use super::*;
+    use std::collections::HashMap;
+    use zbus::wire::{OwnedObjectPath, OwnedVariant, Variant};
+
+    const BUS_NAME: &str = "org.freedesktop.secrets";
+    const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+    const DEFAULT_COLLECTION: &str = "/org/freedesktop/secrets/aliases/default";
+
+    fn attrs(me: EndpointId) -> HashMap<String, String> {
+        HashMap::from([
+            ("application".to_string(), "remote-control".to_string()),
+            ("kind".to_string(), "easytier-room".to_string()),
+            ("device_id".to_string(), me.to_string()),
+        ])
+    }
+
+    async fn open_session(bus: &zbus::Connection) -> Result<OwnedObjectPath> {
+        let svc = zbus::Proxy::new(bus, BUS_NAME, SERVICE_PATH, "org.freedesktop.Secret.Service")
+            .await
+            .context("系统密钥环服务不可用")?;
+        let (_out, session): (OwnedVariant, OwnedObjectPath) = svc
+            .call("OpenSession", &("plain", Variant::from("")))
+            .await
+            .context("无法打开系统密钥环会话")?;
+        Ok(session)
+    }
+
+    async fn close_session(bus: &zbus::Connection, session: &OwnedObjectPath) {
+        if let Ok(p) = zbus::Proxy::new(bus, BUS_NAME, session.as_str(), "org.freedesktop.Secret.Session").await {
+            let _: std::result::Result<(), _> = p.call("Close", &()).await;
+        }
+    }
+
+    pub(super) async fn get(me: EndpointId) -> Result<Option<Vec<u8>>> {
+        let bus = zbus::Connection::session().await.context("系统密钥环不可用（无会话总线）")?;
+        let svc = zbus::Proxy::new(&bus, BUS_NAME, SERVICE_PATH, "org.freedesktop.Secret.Service")
+            .await
+            .context("系统密钥环服务不可用")?;
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = svc
+            .call("SearchItems", &(attrs(me),))
+            .await
+            .context("查询系统密钥环失败")?;
+        let Some(item_path) = unlocked.into_iter().next() else {
+            ensure!(locked.is_empty(), "系统密钥环已锁定，请解锁后重试");
+            return Ok(None);
+        };
+        let session = open_session(&bus).await?;
+        let item = zbus::Proxy::new(&bus, BUS_NAME, item_path.as_str(), "org.freedesktop.Secret.Item").await;
+        let res = match item {
+            Ok(p) => {
+                let secret: std::result::Result<(OwnedObjectPath, Vec<u8>, Vec<u8>, String), _> =
+                    p.call("GetSecret", &(&session,)).await;
+                secret.map(|(_, _, val, _)| Some(val)).context("读取系统密钥环凭据失败")
+            }
+            Err(e) => Err(e).context("打开系统密钥环条目失败"),
+        };
+        close_session(&bus, &session).await;
+        res
+    }
+
+    pub(super) async fn set(me: EndpointId, plain: &[u8]) -> Result<()> {
+        let bus = zbus::Connection::session().await.context("系统密钥环不可用（无会话总线）")?;
+        let col = zbus::Proxy::new(&bus, BUS_NAME, DEFAULT_COLLECTION, "org.freedesktop.Secret.Collection")
+            .await
+            .context("系统密钥环默认集合不可用")?;
+        let locked: bool = col.get_property("Locked").await.context("检查系统密钥环锁定状态失败")?;
+        ensure!(!locked, "系统密钥环已锁定，请解锁后重试");
+        let session = open_session(&bus).await?;
+        let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+        props.insert("org.freedesktop.Secret.Item.Label", Variant::from("Remote Control EasyTier Room"));
+        props.insert("org.freedesktop.Secret.Item.Attributes", Variant::from(attrs(me)));
+        let secret = (&session, Vec::<u8>::new(), plain.to_vec(), "application/json");
+        let res: std::result::Result<(OwnedObjectPath, OwnedObjectPath), _> =
+            col.call("CreateItem", &(props, secret, true)).await;
+        close_session(&bus, &session).await;
+        let (item, prompt) = res.context("写入系统密钥环失败")?;
+        ensure!(item.as_str() != "/" && prompt.as_str() == "/", "系统密钥环拒绝写入或需要交互解锁");
+        Ok(())
+    }
+}
+
 impl Room {
-    fn path(dir: &Path, me: EndpointId) -> PathBuf {
+    fn legacy_path(dir: &Path, me: EndpointId) -> PathBuf {
         dir.join(format!("room-{me}.json"))
     }
-    fn read(dir: &Path, me: EndpointId) -> Result<Self> {
-        match fs::File::open(Self::path(dir, me)) {
+    fn parse_plain(mut bytes: Vec<u8>) -> Result<Self> {
+        let len_ok = bytes.len() <= 8192;
+        let parsed = if len_ok {
+            serde_json::from_slice::<Self>(&bytes).map_err(|_| anyhow!("房间设置无效"))
+        } else {
+            Err(anyhow!("房间设置无效"))
+        };
+        wipe_bytes(&mut bytes);
+        parsed
+    }
+    fn read_legacy(dir: &Path, me: EndpointId) -> Result<Option<Self>> {
+        match fs::File::open(Self::legacy_path(dir, me)) {
             Ok(file) => {
                 use std::io::Read;
                 let mut bytes = Vec::new();
                 file.take(8193).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= 8192, "房间设置无效");
-                Ok(serde_json::from_slice(&bytes).map_err(|_| anyhow!("房间设置无效"))?)
+                Self::parse_plain(bytes).map(Some)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
-    pub fn local(me: EndpointId, service: bool) -> Result<Self> {
-        Self::read(&room_dir(service)?, me)
+    fn remove_legacy(dir: &Path, me: EndpointId) {
+        let _ = fs::remove_file(Self::legacy_path(dir, me));
+    }
+    fn read_protected(
+        #[allow(unused_variables)] rt: &tokio::runtime::Handle,
+        #[allow(unused_variables)] dir: &Path,
+        #[allow(unused_variables)] privileged: bool,
+        me: EndpointId,
+    ) -> Result<Option<Vec<u8>>> {
+        #[cfg(windows)]
+        {
+            let path = secret_path(dir, me);
+            let cipher = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let plain = crate::unlock_vault::dpapi_unprotect_with(&cipher, DPAPI_ENTROPY)
+                .context("无法解密 EasyTier 房间配置")?;
+            Ok(Some(plain))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::unlock_vault::mac_keychain::get_for_service(KEYCHAIN_SERVICE, &me.to_string())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            rt.block_on(linux_secret_service::get(me))
+        }
+    }
+    fn write_protected(
+        #[allow(unused_variables)] rt: &tokio::runtime::Handle,
+        #[allow(unused_variables)] dir: &Path,
+        #[allow(unused_variables)] privileged: bool,
+        me: EndpointId,
+        plain: &[u8],
+    ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            ensure_dir(dir, privileged)?;
+            let sdir = ensure_secret_dir(dir, privileged)?;
+            let cipher = crate::unlock_vault::dpapi_protect_with(plain, DPAPI_ENTROPY)
+                .context("无法加密 EasyTier 房间配置")?;
+            crate::store::write_atomic(&sdir.join(format!("room-{me}.bin")), &cipher)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::unlock_vault::mac_keychain::set_for_service(
+                KEYCHAIN_SERVICE,
+                &me.to_string(),
+                plain,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            rt.block_on(linux_secret_service::set(me, plain))
+        }
+    }
+    fn write_secure_no_cleanup(
+        &self,
+        rt: &tokio::runtime::Handle,
+        dir: &Path,
+        privileged: bool,
+        me: EndpointId,
+    ) -> Result<()> {
+        let mut data = serde_json::to_vec(self)?;
+        let too_large = data.len() > 8192;
+        if too_large {
+            wipe_bytes(&mut data);
+            bail!("房间设置过大");
+        }
+        let res = Self::write_protected(rt, dir, privileged, me, &data);
+        wipe_bytes(&mut data);
+        res
+    }
+    fn write_secure(
+        &self,
+        rt: &tokio::runtime::Handle,
+        dir: &Path,
+        privileged: bool,
+        me: EndpointId,
+    ) -> Result<()> {
+        self.write_secure_no_cleanup(rt, dir, privileged, me)?;
+        Self::remove_legacy(dir, me);
+        Ok(())
+    }
+    fn read_secure(
+        rt: &tokio::runtime::Handle,
+        dir: &Path,
+        privileged: bool,
+        me: EndpointId,
+    ) -> Result<Self> {
+        if let Some(plain) = Self::read_protected(rt, dir, privileged, me)? {
+            let room = Self::parse_plain(plain)?;
+            Self::remove_legacy(dir, me);
+            return Ok(room);
+        }
+        let Some(mut legacy) = Self::read_legacy(dir, me)? else {
+            return Ok(Self::default());
+        };
+        let mig_res = (|| -> Result<Self> {
+            legacy.write_secure_no_cleanup(rt, dir, privileged, me)?;
+            let verify = Self::read_protected(rt, dir, privileged, me)?
+                .context("迁移后未能读取已加密的房间配置")?;
+            let room = Self::parse_plain(verify)?;
+            Self::remove_legacy(dir, me);
+            Ok(room)
+        })();
+        legacy.wipe();
+        mig_res
+    }
+    fn summary(&self) -> RoomSummary {
+        RoomSummary {
+            enabled: self.enabled,
+            room_name: self.room_name.clone(),
+            peers: self.peers.clone(),
+            has_secret: !self.room_secret.is_empty(),
+        }
+    }
+    fn wipe(&mut self) {
+        wipe_string(&mut self.room_secret);
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -1057,50 +1325,83 @@ impl Plugin {
             .get(&id)
             .map(|p| ([127, 0, 0, 1], *p).into())
     }
-    pub fn configure(self: &Arc<Self>, mut room: Room) -> Result<()> {
+    pub fn room_summary(&self) -> Result<RoomSummary> {
         let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
-        room.room_name = room.room_name.trim().to_owned();
-        if room.peers.is_empty() {
-            room.peers = Room::default().peers;
+        let mut room = Room::read_secure(&self.rt, &dir, self.privileged, self.me)?;
+        let summary = room.summary();
+        room.wipe();
+        Ok(summary)
+    }
+    pub fn room_qr_code(&self) -> Result<String> {
+        let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
+        let mut room = Room::read_secure(&self.rt, &dir, self.privileged, self.me)?;
+        let res = room.code();
+        room.wipe();
+        res
+    }
+    pub fn configure(self: &Arc<Self>, mut save: RoomSave) -> Result<()> {
+        let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
+        if let Some(ref s) = save.new_secret {
+            ensure!(!s.is_empty(), "房间密码不能为空");
         }
+        {
+            let s = self.state.lock().unwrap();
+            ensure!(!s.closed && !s.busy, "插件正忙或节点已停止");
+        }
+        let room_secret = match save.new_secret.take() {
+            Some(s) => s,
+            None => {
+                let mut existing = match Room::read_secure(&self.rt, &dir, self.privileged, self.me) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if !save.enabled {
+                            let mut s = self.state.lock().unwrap();
+                            Self::retire(&mut s, &self.peers_tx);
+                            s.status = "已停用".into();
+                        }
+                        return Err(e);
+                    }
+                };
+                let secret = std::mem::take(&mut existing.room_secret);
+                existing.wipe();
+                secret
+            }
+        };
+        let mut room = Room {
+            enabled: save.enabled,
+            room_name: save.room_name.trim().to_owned(),
+            room_secret,
+            peers: if save.peers.is_empty() {
+                Room::default().peers
+            } else {
+                save.peers
+            },
+        };
         if room.enabled {
-            room.validate()?;
+            if let Err(e) = room.validate() {
+                room.wipe();
+                return Err(e);
+            }
         }
-        let data = serde_json::to_vec(&room)?;
-        ensure!(data.len() <= 8192, "房间设置过大");
-        let need_install = room.enabled && !dir.join(EXE).try_exists().unwrap_or(false);
+        let save_res = room.write_secure(&self.rt, &dir, self.privileged, self.me);
+        let enabled = room.enabled;
+        room.wipe();
+        save_res?;
+
+        let need_install = enabled && !dir.join(EXE).try_exists().unwrap_or(false);
         let mut s = self.state.lock().unwrap();
         ensure!(!s.closed && !s.busy, "插件正忙或节点已停止");
+        if !need_install {
+            self.restart(&mut s);
+            return Ok(());
+        }
         s.busy = true;
         Self::retire(&mut s, &self.peers_tx);
-        s.status = if need_install {
-            "正在下载并校验"
-        } else {
-            "正在保存设置"
-        }
-        .into();
-        let path = Room::path(&dir, self.me);
+        s.status = "正在下载并校验".into();
         let privileged = self.privileged;
         let plugin = self.clone();
         self.rt.spawn(async move {
-            let dir_for_save = dir.clone();
-            let save_res = tokio::task::spawn_blocking(move || {
-                ensure_dir(&dir_for_save, privileged)?;
-                write_private_atomic(&path, &data)
-            })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
-            if let Err(e) = save_res {
-                crate::log!("easytier: save room config failed: {e:#}");
-                let mut s = plugin.state.lock().unwrap();
-                s.busy = false;
-                s.status = format!("插件设置保存失败：{e}");
-                return;
-            }
-            if need_install
-                && let Err(e) = install(&dir, privileged).await
-            {
+            if let Err(e) = install(&dir, privileged).await {
                 crate::log!("easytier: install failed: {e:#}");
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
@@ -1167,14 +1468,23 @@ async fn run(
     relay: bool,
     mut rx: mpsc::Receiver<Forward>,
 ) -> Result<&'static str> {
-    let room = Room::read(dir, me)?;
     if !dir.join(EXE).try_exists()? {
         return Ok("未安装");
     }
+    let rt = tokio::runtime::Handle::current();
+    let dir_for_read = dir.to_owned();
+    let mut room = tokio::task::spawn_blocking(move || {
+        Room::read_secure(&rt, &dir_for_read, privileged, me)
+    })
+    .await??;
     if !room.enabled {
+        room.wipe();
         return Ok("已安装，未启用");
     }
-    room.validate()?;
+    if let Err(e) = room.validate() {
+        room.wipe();
+        return Err(e);
+    }
     // CreateProcess can block (e.g. antivirus). Never hold the fast-path
     // mutex there. A superseded child gets no configuration, and its job dies.
     let path = dir.to_owned();
@@ -1184,12 +1494,14 @@ async fn run(
     {
         let mut s = shared.lock().unwrap();
         if s.generation != epoch {
+            room.wipe();
             return Ok("已停用");
         }
         s.job = Some(job);
     }
     let config = json!({"hostname":format!("rc-{me}"), "room_name":room.room_name, "room_secret":room.room_secret,
         "peers":room.peers, "host_udp_port":port,"allow_relay":relay});
+    room.wipe();
     ensure!(
         session.call(json!({"cmd":"start","config":config})).await?["ok"] == true,
         "插件拒绝启动"
@@ -1524,5 +1836,83 @@ mod tests {
         fs::set_permissions(&pin, fs::Permissions::from_mode(0o664)).unwrap();
         assert!(verified_image(&root, true).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn easytier_dpapi_migration_and_configure_preserve_or_recover_secret() {
+        let id = iroh::SecretKey::generate().public();
+        let root = std::env::temp_dir().join(format!("rc-et-sec-{id}"));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Legacy plaintext room-{me}.json migrates to DPAPI bin and deletes plaintext.
+        let legacy_path = Room::legacy_path(&root, id);
+        let legacy = Room {
+            enabled: true,
+            room_name: "home-room".into(),
+            room_secret: "super-secret-legacy-1".into(),
+            peers: vec!["tcp://node.example:11010".into()],
+        };
+        fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut plugin = Plugin::new(id);
+        plugin.dir = Some(root.clone());
+        plugin.privileged = false;
+        let plugin = Arc::new(plugin);
+
+        let summary = plugin.room_summary().unwrap();
+        assert!(summary.enabled);
+        assert_eq!(summary.room_name, "home-room");
+        assert!(summary.has_secret);
+        assert!(!legacy_path.exists(), "legacy plaintext file must be removed after migration");
+        let bin = fs::read(secret_path(&root, id)).unwrap();
+        assert!(!bin.windows(b"super-secret-legacy-1".len()).any(|w| w == b"super-secret-legacy-1"));
+        assert_eq!(plugin.room_qr_code().unwrap(), legacy.code().unwrap());
+
+        // 2. Updating name/peers with new_secret: None preserves existing secret.
+        plugin
+            .configure(RoomSave {
+                enabled: false,
+                room_name: "renamed-room".into(),
+                peers: vec!["quic://node.example:11012".into()],
+                new_secret: None,
+            })
+            .unwrap();
+        let expected_renamed = Room {
+            enabled: false,
+            room_name: "renamed-room".into(),
+            room_secret: "super-secret-legacy-1".into(),
+            peers: vec!["quic://node.example:11012".into()],
+        };
+        assert_eq!(plugin.room_qr_code().unwrap(), expected_renamed.code().unwrap());
+
+        // 3. Empty new_secret is rejected without wiping existing secret.
+        assert!(
+            plugin
+                .configure(RoomSave {
+                    enabled: false,
+                    room_name: "renamed-room".into(),
+                    peers: vec!["quic://node.example:11012".into()],
+                    new_secret: Some(String::new()),
+                })
+                .is_err()
+        );
+
+        // 4. Corrupt ciphertext can be recovered by supplying a fresh new_secret.
+        fs::write(secret_path(&root, id), b"corrupt-bytes").unwrap();
+        assert!(plugin.room_summary().is_err());
+        plugin
+            .configure(RoomSave {
+                enabled: false,
+                room_name: "recovered".into(),
+                peers: vec!["tcp://node.example:11010".into()],
+                new_secret: Some("x".repeat(500)),
+            })
+            .unwrap();
+        assert!(plugin.room_summary().unwrap().has_secret);
+        // Room > 512 chars for QR still saves (<= 8192 bytes), only QR export rejects.
+        assert!(plugin.room_qr_code().is_err());
+
+        plugin.stop().await;
+        fs::remove_dir_all(&root).unwrap();
     }
 }

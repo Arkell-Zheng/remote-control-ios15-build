@@ -876,7 +876,7 @@ fn parse_node_reply(answer: &str) -> Result<String> {
         Some(("ok", rest)) => Ok(rest.to_string()),
         Some(("err", e)) => Err(anyhow!("{e}")),
         _ if answer == "ok" => Ok(String::new()),
-        _ => Err(anyhow!("bad answer: {answer}")),
+        _ => Err(anyhow!("malformed node reply")),
     }
 }
 
@@ -1119,6 +1119,10 @@ mod admin_reply_tests {
         }
         assert_eq!(parse_node_reply("err\tdenied\n").unwrap_err().to_string(), "denied\n");
         assert!(parse_node_reply("bad\nupdating\t1.2.9").is_err());
+        assert_eq!(
+            parse_node_reply("bad\nrcet1:synthetic-test-value").unwrap_err().to_string(),
+            "malformed node reply",
+        );
     }
 }
 
