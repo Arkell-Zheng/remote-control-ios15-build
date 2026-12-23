@@ -84,12 +84,18 @@ fn local_caps_lock() -> bool {
     unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID) & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT != 0 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PendingFrame<P> {
+    Show(P, u64),
+    Clear,
+}
+
 /// Only the main thread takes a picture or updates the committed picture. A stale
 /// handle or a delayed callback cannot consume work for a different window.
 struct FrameSlot<P> {
     generation: usize,
-    shown: Option<P>,
-    pending: Option<P>,
+    shown: Option<(P, u64)>,
+    pending: Option<PendingFrame<P>>,
     scheduled: bool,
 }
 
@@ -98,13 +104,23 @@ impl<P> FrameSlot<P> {
         Self { generation, shown: None, pending: None, scheduled: false }
     }
 
-    fn enqueue(&mut self, generation: usize, pic: P) -> Option<(bool, bool)> {
+    fn enqueue(&mut self, generation: usize, pic: P, epoch: u64) -> Option<(bool, bool)> {
         if generation == 0 || generation != self.generation { return None; }
-        let displaced = self.pending.replace(pic).is_some();
+        let displaced = matches!(
+            self.pending.replace(PendingFrame::Show(pic, epoch)),
+            Some(PendingFrame::Show(..))
+        );
         Some((!std::mem::replace(&mut self.scheduled, true), displaced))
     }
 
-    fn take(&mut self, generation: usize) -> Option<P> {
+    fn clear(&mut self, generation: usize) -> Option<bool> {
+        if generation == 0 || generation != self.generation { return None; }
+        self.shown = None;
+        self.pending = Some(PendingFrame::Clear);
+        Some(!std::mem::replace(&mut self.scheduled, true))
+    }
+
+    fn take(&mut self, generation: usize) -> Option<PendingFrame<P>> {
         if self.generation != generation { return None; }
         self.scheduled = false;
         self.pending.take()
@@ -114,42 +130,97 @@ impl<P> FrameSlot<P> {
 #[test]
 fn macviewer_frame_slot_coalesces_and_invalidates_stale_generation() {
     let mut slot: FrameSlot<u8> = FrameSlot::new(4);
-    assert_eq!(slot.enqueue(0, 10), None);
-    assert_eq!(slot.enqueue(3, 10), None);
-    assert_eq!(slot.enqueue(4, 10), Some((true, false)));
-    assert_eq!(slot.enqueue(4, 20), Some((false, true)));
+    assert_eq!(slot.enqueue(0, 10, 0), None);
+    assert_eq!(slot.enqueue(3, 10, 0), None);
+    assert_eq!(slot.enqueue(4, 10, 0), Some((true, false)));
+    assert_eq!(slot.enqueue(4, 20, 0), Some((false, true)));
     assert_eq!(slot.take(3), None);
-    assert_eq!(slot.take(4), Some(20));
+    assert_eq!(slot.take(4), Some(PendingFrame::Show(20, 0)));
     assert_eq!(slot.take(4), None);
-    assert_eq!(slot.enqueue(4, 30), Some((true, false)));
+    assert_eq!(slot.enqueue(4, 30, 2), Some((true, false)));
+    slot.shown = Some((20, 0));
+    assert_eq!(slot.clear(3), None);
+    assert_eq!(slot.clear(4), Some(false));
+    assert!(slot.shown.is_none());
+    assert_eq!(slot.take(4), Some(PendingFrame::Clear));
+    assert_eq!(slot.clear(4), Some(true));
+    assert_eq!(slot.enqueue(4, 35, 2), Some((false, false)));
+    assert_eq!(slot.take(4), Some(PendingFrame::Show(35, 2)));
     slot = FrameSlot::new(5);
     assert_eq!(slot.take(4), None);
-    assert_eq!(slot.enqueue(4, 40), None);
-    assert_eq!(slot.enqueue(5, 50), Some((true, false)));
-    assert_eq!(slot.take(5), Some(50));
+    assert_eq!(slot.enqueue(4, 40, 2), None);
+    assert_eq!(slot.enqueue(5, 50, 2), Some((true, false)));
+    assert_eq!(slot.take(5), Some(PendingFrame::Show(50, 2)));
 }
 
 static FRAMES: Mutex<FrameSlot<Picture>> = Mutex::new(FrameSlot::new(0));
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
+fn schedule_commit(generation: usize, wake: bool) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        autoreleasepool(|_| commit_latest(generation, mtm));
+    } else if wake {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            autoreleasepool(|_| commit_latest(generation, MainThreadMarker::new().expect("main queue")));
+        });
+    }
+}
+
+pub(crate) fn clear_current_picture() {
+    let (generation, wake) = {
+        let mut slot = FRAMES.lock().unwrap();
+        let generation = slot.generation;
+        let Some(wake) = slot.clear(generation) else { return };
+        (generation, wake)
+    };
+    schedule_commit(generation, wake);
+}
+
 fn commit_latest(generation: usize, _mtm: MainThreadMarker) {
-    let Some(pic) = FRAMES.lock().unwrap().take(generation) else { return };
-    if CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) { return; }
-    let layer = UI.with_borrow(|slot| {
-        slot.as_ref().filter(|ui| ui.generation == generation).map(|ui| ui.layer.clone())
+    crate::view::with_present_epoch(|cur_epoch| {
+        let Some(pending) = FRAMES.lock().unwrap().take(generation) else { return };
+        if CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) { return; }
+        let layer = UI.with_borrow(|slot| {
+            slot.as_ref().filter(|ui| ui.generation == generation).map(|ui| ui.layer.clone())
+        });
+        let Some(layer) = layer else { return };
+        match pending {
+            PendingFrame::Show(pic, pic_epoch) if cur_epoch & 1 == 0 && pic_epoch == cur_epoch => {
+                let surface = unsafe { CVPixelBufferGetIOSurface(pic.pixel_buffer()) };
+                if surface.is_null() { return; }
+                // Both the old and new pixel buffers stay alive through the transaction.
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
+                CATransaction::commit();
+                let pb = pic.pixel_buffer();
+                let size = unsafe {
+                    (
+                        crate::macmedia::CVPixelBufferGetWidth(pb) as u32,
+                        crate::macmedia::CVPixelBufferGetHeight(pb) as u32,
+                    )
+                };
+                let mut slot = FRAMES.lock().unwrap();
+                if slot.generation == generation {
+                    slot.shown = Some((pic, pic_epoch));
+                }
+                drop(slot);
+                if COMMITTED_SIZE.replace(Some(size)) != Some(size) { host_cursor_changed(); }
+            }
+            PendingFrame::Clear | PendingFrame::Show(..) => {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                unsafe { layer.setContents(None) };
+                CATransaction::commit();
+                let mut slot = FRAMES.lock().unwrap();
+                if slot.generation == generation {
+                    slot.shown = None;
+                }
+                drop(slot);
+                if COMMITTED_SIZE.replace(None).is_some() { host_cursor_changed(); }
+            }
+        }
     });
-    let Some(layer) = layer else { return };
-    let surface = unsafe { CVPixelBufferGetIOSurface(pic.pixel_buffer()) };
-    if surface.is_null() { return; }
-    // Both the old and new pixel buffers stay alive through the transaction.
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    unsafe { layer.setContents(Some(&*(surface as *const AnyObject))) };
-    CATransaction::commit();
-    let pb = pic.pixel_buffer();
-    let size = unsafe { (crate::macmedia::CVPixelBufferGetWidth(pb) as u32, crate::macmedia::CVPixelBufferGetHeight(pb) as u32) };
-    FRAMES.lock().unwrap().shown = Some(pic);
-    if COMMITTED_SIZE.replace(Some(size)) != Some(size) { host_cursor_changed(); }
 }
 
 impl Handle {
@@ -159,15 +230,21 @@ impl Handle {
         RESET_GAP.swap(false, Ordering::AcqRel)
     }
 
-    pub(crate) fn shown_picture(&self) -> Option<Picture> {
+    pub(crate) fn shown_picture(&self, epoch: u64) -> Option<Picture> {
         let slot = FRAMES.lock().unwrap();
         if slot.generation != self.generation || CLOSED.load(Ordering::Acquire) { return None; }
-        slot.shown.as_ref().map(|p| Picture(p.0.clone()))
+        slot.shown.as_ref().filter(|(_, e)| *e == epoch).map(|(p, _)| Picture(p.0.clone()))
+    }
+
+    pub(crate) fn clear(&self) {
+        let generation = self.generation;
+        let Some(wake) = FRAMES.lock().unwrap().clear(generation) else { return };
+        schedule_commit(generation, wake);
     }
 
     /// Enqueues the latest decoded picture for main-thread presentation without blocking.
     /// Returns `Some(displaced)` when accepted (`displaced` is true if an unpresented frame was overwritten).
-    pub fn show(&self, pic: Picture) -> Option<bool> {
+    pub fn show(&self, pic: Picture, epoch: u64) -> Option<bool> {
         let pb = pic.pixel_buffer();
         if pb.is_null()
             || unsafe { CVPixelBufferGetIOSurface(pb) }.is_null()
@@ -177,14 +254,8 @@ impl Handle {
             return None;
         }
         let generation = self.generation;
-        let (wake, displaced) = FRAMES.lock().unwrap().enqueue(generation, pic)?;
-        if let Some(mtm) = MainThreadMarker::new() {
-            autoreleasepool(|_| commit_latest(generation, mtm));
-        } else if wake {
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                autoreleasepool(|_| commit_latest(generation, MainThreadMarker::new().expect("main queue")));
-            });
-        }
+        let (wake, displaced) = FRAMES.lock().unwrap().enqueue(generation, pic, epoch)?;
+        schedule_commit(generation, wake);
         Some(displaced)
     }
 }
@@ -1911,7 +1982,7 @@ fn show_custom_vdisplay_dialog() {
 }
 
 fn open_unlock_sheet(win: &NSWindow, target: &Target, error: Option<String>) {
-    if window::is_closed() || win.attachedSheet().is_some() {
+    if window::is_closed() || !win.isVisible() || win.isMiniaturized() || win.attachedSheet().is_some() {
         return;
     }
     if let Some(existing) = target.ivars().unlock_sheet.take() {
@@ -3396,8 +3467,18 @@ impl GroupWindows {
             if let Some(sheet) = win.attachedSheet() {
                 // End only our own sheet, once. AppKit detaches it asynchronously;
                 // keep requested set and resume after the sheet is gone.
-                if let Some(guide) = target.ivars().guide.take() && std::ptr::eq(&*guide, &*sheet) {
-                    win.endSheet(&sheet);
+                let end_if_match = |slot: &Cell<Option<Retained<NSWindow>>>| -> bool {
+                    if let Some(owned) = slot.take() {
+                        if std::ptr::eq(&*owned, &*sheet) {
+                            win.endSheet(&sheet);
+                            return true;
+                        }
+                        slot.set(Some(owned));
+                    }
+                    false
+                };
+                if !end_if_match(&target.ivars().guide) && end_if_match(&target.ivars().unlock_sheet) {
+                    window::set_unlock_dialog_active(false);
                 }
                 return;
             }
@@ -3723,7 +3804,10 @@ pub fn run_loop() {
             maybe_prompt_no_display(&win, &target);
             if let Some(cmd) = window::take_unlock_dialog_cmd() {
                 match cmd {
-                    window::UnlockDialogCmd::Open { error } => open_unlock_sheet(&win, &target, error),
+                    window::UnlockDialogCmd::Open { error } if !group.requested => {
+                        open_unlock_sheet(&win, &target, error);
+                    }
+                    window::UnlockDialogCmd::Open { .. } => {}
                     window::UnlockDialogCmd::Close => {
                         if let Some(sheet) = target.ivars().unlock_sheet.take() {
                             win.endSheet(&sheet);

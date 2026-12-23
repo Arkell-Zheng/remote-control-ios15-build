@@ -576,7 +576,11 @@ pub(crate) fn submit_unlock_password(mut secret: String, remember: bool) {
 }
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
-    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+    let can = locked && can_unlock;
+    REMOTE_CAN_UNLOCK.store(can, Ordering::Release);
+    if !can {
+        close_unlock_dialog();
+    }
     if !locked {
         let mut g = UNLOCK_FEEDBACK.lock().unwrap();
         if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
@@ -706,6 +710,13 @@ mod unlock_dialog_tests {
         assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Close)));
         set_unlock_dialog_active(false);
         assert!(!unlock_dialog_active());
+
+        set_remote_lock_state(true, true);
+        assert!(take_unlock_dialog_cmd().is_none());
+        set_remote_lock_state(false, false);
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Close)));
+        set_remote_lock_state(true, false);
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Close)));
     }
 }
 

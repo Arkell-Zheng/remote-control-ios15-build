@@ -985,12 +985,8 @@ pub(crate) fn capture_shot(target: ShotTarget, max_width: u32, want_jpg: bool, q
 
         let src_width = src_w.round().max(1.0) as u32;
         let src_height = src_h.round().max(1.0) as u32;
-        let (width, height) = if max_width > 0 && src_width > max_width {
-            let scale = max_width as f64 / src_w;
-            (max_width, (src_h * scale).round().max(1.0) as u32)
-        } else {
-            (src_width, src_height)
-        };
+        let pixel_scale = f64::from(unsafe { filter.pointPixelScale() }).max(1.0);
+        let (width, height) = shot_output_dims(src_w, src_h, pixel_scale, max_width);
 
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
@@ -1024,6 +1020,8 @@ pub(crate) fn capture_shot(target: ShotTarget, max_width: u32, want_jpg: bool, q
             .map_err(|_| anyhow!("ScreenCaptureKit screenshot timed out"))??;
 
         let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let actual_w = rep.pixelsWide().max(1) as u32;
+        let actual_h = rep.pixelsHigh().max(1) as u32;
         let (bytes, format) = if want_jpg {
             let q = NSNumber::new_f64(f64::from(quality.clamp(10, 100)) / 100.0);
             let val: &AnyObject = &q;
@@ -1038,6 +1036,27 @@ pub(crate) fn capture_shot(target: ShotTarget, max_width: u32, want_jpg: bool, q
             (png.to_vec(), "png")
         };
 
-        Ok(ShotImage { bytes, format, width, height, src_width, src_height })
+        Ok(ShotImage { bytes, format, width: actual_w, height: actual_h, src_width, src_height })
     })
+}
+
+fn shot_output_dims(src_w: f64, src_h: f64, pixel_scale: f64, max_width: u32) -> (u32, u32) {
+    let scale = pixel_scale.max(1.0);
+    let native_w = (src_w * scale).round().max(1.0);
+    let native_h = (src_h * scale).round().max(1.0);
+    if max_width > 0 && native_w > f64::from(max_width) {
+        let ratio = f64::from(max_width) / native_w;
+        (max_width, (native_h * ratio).round().max(1.0) as u32)
+    } else {
+        (native_w as u32, native_h as u32)
+    }
+}
+
+#[test]
+fn shot_output_dims_preserves_retina_native_pixels_and_caps_width() {
+    assert_eq!(shot_output_dims(1512.0, 982.0, 2.0, 0), (3024, 1964));
+    assert_eq!(shot_output_dims(1512.0, 982.0, 2.0, 1280), (1280, 831));
+    assert_eq!(shot_output_dims(1512.0, 982.0, 2.0, 2000), (2000, 1299));
+    assert_eq!(shot_output_dims(400.0, 300.0, 2.0, 1280), (800, 600));
+    assert_eq!(shot_output_dims(1920.0, 1080.0, 1.0, 0), (1920, 1080));
 }

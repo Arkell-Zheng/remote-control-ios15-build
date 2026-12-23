@@ -134,7 +134,11 @@ pub(super) fn clear_router() {
 static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
-    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+    let can = locked && can_unlock;
+    REMOTE_CAN_UNLOCK.store(can, Ordering::Release);
+    if !can {
+        super::close_unlock_dialog();
+    }
 }
 
 pub fn remote_can_unlock() -> bool {

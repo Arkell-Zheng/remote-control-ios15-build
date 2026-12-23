@@ -692,6 +692,7 @@ pub(super) fn run_connected(
                     Ok(want) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                         window::game_mouse::connected(false);
+                        window::set_remote_lock_state(false, false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         local().popouts.store(false, Ordering::Release);
                         local().private_switch.store(false, Ordering::Release);

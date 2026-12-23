@@ -131,7 +131,22 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
     let mut h264_only = false;
     let mut batch: Vec<Delivered> = Vec::new();
     let base_wait = idle_wait(std::env::args_os().skip(1));
+    let detached = crate::window::detached();
+    let current_epoch = || if detached { super::local().picture_epoch.load(Ordering::Acquire) } else { 0 };
+    let mut epoch = 0;
     while !sh.quit.load(Ordering::Acquire) {
+        let now_epoch = current_epoch();
+        if epoch != now_epoch {
+            epoch = now_epoch;
+            dec = crate::macdecode::Decoder::default();
+            last_shown = None;
+            *sh.last_picture.lock().unwrap() = None;
+            win.clear();
+            if epoch & 1 == 0 {
+                last_key_req = None;
+                maybe_request_key(sh, &mut last_key_req, Instant::now());
+            }
+        }
         let minimized = crate::macviewer::is_minimized();
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
         if minimized {
@@ -159,6 +174,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         // Frame arrival and queue close both notify, including a close before join.
         if !frames.take_wait_into(wait, &mut batch) { break; }
         if sh.quit.load(Ordering::Acquire) { break; }
+        if epoch & 1 != 0 || current_epoch() != epoch { continue; }
         let batch_len = batch.len();
         autoreleasepool(|_| {
             let mut newest: Option<(Picture, Delivered, (u32, u32))> = None;
@@ -221,8 +237,9 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     }
                 }
             }
-            if let Some((pic, f, size)) = newest
-                && let Some(displaced) = win.show(pic)
+            if current_epoch() == epoch
+                && let Some((pic, f, size)) = newest
+                && let Some(displaced) = win.show(pic, epoch)
             {
                 crate::window::set_stream(size);
                 if !crate::macviewer::is_minimized() {
@@ -247,10 +264,12 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     });
                 }
             }
-            if let Some((path, pic)) = take_ready_shot(&sh.shot, || win.shown_picture()) {
-                let r = save_bmp(&pic, &path);
-                log!("shot {}: {r:?}", path.display());
-            }
+            let _ = super::with_current_picture(detached, epoch, || {
+                if let Some((path, pic)) = take_ready_shot(&sh.shot, || win.shown_picture(epoch)) {
+                    let r = save_bmp(&pic, &path);
+                    log!("shot {}: {r:?}", path.display());
+                }
+            });
         });
         let dropped = frames.take_dropped_pframes();
         if batch_len > 0 || dropped > 0 {

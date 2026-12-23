@@ -1293,21 +1293,43 @@ fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Insta
 // A detached window survives a privacy transition, but none of its old pixels may.
 
 pub(crate) fn popout_picture_wait(waiting: bool) {
-    let state = local();
-    let _guard = state.present.lock().unwrap();
-    let old = local().picture_epoch.load(Ordering::Relaxed);
-    if (old & 1 != 0) != waiting {
-        local().picture_epoch.store(old.wrapping_add(1), Ordering::Release);
+    let changed = {
+        let state = local();
+        let _guard = state.present.lock().unwrap();
+        let old = state.picture_epoch.load(Ordering::Relaxed);
+        if (old & 1 != 0) != waiting {
+            state.picture_epoch.store(old.wrapping_add(1), Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if changed {
+        crate::macviewer::clear_current_picture();
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = changed;
 }
 
 // Serialize only the final detached-window pixel consumer against permission changes.
 // Checking before decode is not enough: Present can wait and a resize reuses the last image.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
     let state = local();
     let _guard = detached.then(|| state.present.lock().unwrap());
     (!detached || (epoch & 1 == 0 && local().picture_epoch.load(Ordering::Acquire) == epoch)).then(f)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn with_present_epoch(f: impl FnOnce(u64)) {
+    if !crate::window::detached() {
+        f(0);
+        return;
+    }
+    let state = local();
+    let _guard = state.present.lock().unwrap();
+    f(state.picture_epoch.load(Ordering::Acquire));
 }
 
 #[test]

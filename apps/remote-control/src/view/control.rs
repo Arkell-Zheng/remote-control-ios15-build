@@ -46,7 +46,6 @@ impl AutoUnlock {
             if !locked {
                 self.sent = false;
             }
-            window::close_unlock_dialog();
             return;
         }
         self.maybe_prompt(hint, ctrl);

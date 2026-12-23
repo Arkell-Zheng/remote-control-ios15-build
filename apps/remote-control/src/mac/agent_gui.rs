@@ -123,6 +123,25 @@ fn virtual_screen_rect() -> Rect {
     acc
 }
 
+fn display_id_and_bounds(m: &MonitorDesc) -> (u32, Rect) {
+    let id = m.name.parse::<u32>().unwrap_or_else(|_| unsafe { macsys::CGMainDisplayID() });
+    (id, macsys::display_bounds(id))
+}
+
+fn monitor_info_from_bounds(index: u8, m: &MonitorDesc, bounds: Rect) -> MonitorInfo {
+    MonitorInfo {
+        index,
+        name: m.name.clone(),
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.width().max(0) as u32,
+        height: bounds.height().max(0) as u32,
+        primary: m.primary,
+        is_virtual: m.is_virtual,
+        slot: m.slot,
+    }
+}
+
 fn display_for_region(rx: i32, ry: i32, rw: i32, rh: i32) -> (u32, Rect) {
     let cx = rx + rw / 2;
     let cy = ry + rh / 2;
@@ -203,17 +222,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 let mon_out: Vec<MonitorInfo> = mons
                     .iter()
                     .enumerate()
-                    .map(|(i, m)| MonitorInfo {
-                        index: i as u8,
-                        name: m.name.clone(),
-                        x: m.x,
-                        y: m.y,
-                        width: m.width,
-                        height: m.height,
-                        primary: m.primary,
-                        is_virtual: m.is_virtual,
-                        slot: m.slot,
-                    })
+                    .map(|(i, m)| monitor_info_from_bounds(i as u8, m, display_id_and_bounds(m).1))
                     .collect();
                 let win_out: Vec<WindowInfo> = raw_wins
                     .into_iter()
@@ -286,8 +295,8 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                         .or_else(|| mons.first())
                         .ok_or_else(|| anyhow!("no active display available"))?
                 };
-                let disp_id = m.name.parse::<u32>().unwrap_or_else(|_| unsafe { macsys::CGMainDisplayID() });
-                (ShotTarget::Display { id: disp_id, source_rect: None }, m.x, m.y)
+                let (disp_id, bounds) = display_id_and_bounds(m);
+                (ShotTarget::Display { id: disp_id, source_rect: None }, bounds.left, bounds.top)
             };
 
             let shot = capture_shot(target, max_width, want_jpg, quality)?;
