@@ -11,7 +11,8 @@ import UIKit
 final class NetworkMonitor {
     /// Main queue, once per settled change.
     var onChange: @MainActor () -> Void = {}
-    /// Main queue, every update: the latest path for the network check.
+    /// The initial path is not a network change but still determines session VPN warnings.
+    var onVpnRoute: @MainActor (_ active: Bool, _ usesDefaultRoute: Bool?) -> Void = { _, _ in }
     private(set) var lastPath: NWPath?
 
     private let monitor = NWPathMonitor()
@@ -31,6 +32,8 @@ final class NetworkMonitor {
 
     private func update(_ path: NWPath) {
         lastPath = path
+        let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
+        onVpnRoute(vpn, NetEnvCollector.vpnDefaultRoute(for: path, hasVpn: vpn))
         let key = Self.key(path)
         // The first update describes the network the app started on: nothing changed yet.
         guard let previous = lastKey else {
@@ -62,6 +65,8 @@ final class NetworkMonitor {
             .sorted().joined(separator: ",")
         let active = NetEnvCollector.transportName(for: path)
         let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
+        let vpnDefault = NetEnvCollector.vpnDefaultRoute(for: path, hasVpn: vpn)
+        let vpnRouteKey = vpnDefault.map { $0 ? "1" : "0" } ?? "-"
         let prefixes: [String]
         switch active {
         case "cellular": prefixes = ["pdp_ip"]
@@ -69,7 +74,7 @@ final class NetworkMonitor {
         default: prefixes = ["en", "pdp_ip"]
         }
         let addrs = LocalAddresses.read(prefixes: prefixes, includePrefix: true)
-        return "\(path.status)|\(active)|\(vpn)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
+        return "\(path.status)|\(active)|\(vpn)|\(vpnRouteKey)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
     }
 }
 
@@ -143,9 +148,12 @@ enum NetEnvCollector {
     static func collect(path: NWPath?, appVersion: String, lang: String = "zh") -> NetEnvInfo {
         let hasInternet = path?.status == .satisfied
         let addrs: (v4: [String], v6: [String]) = hasInternet ? LocalAddresses.read() : ([], [])
+        let hasVpn = hasInternet && vpnActive()
+        let vpnDefault = path.flatMap { vpnDefaultRoute(for: $0, hasVpn: hasVpn) }
         return NetEnvInfo(
             transport: path.map { transportName(for: $0) } ?? "none",
-            hasVpn: hasInternet && vpnActive(),
+            hasVpn: hasVpn,
+            vpnDefaultRoute: vpnDefault,
             hasInternet: hasInternet,
             localV4: addrs.v4,
             localV6: addrs.v6,
@@ -156,12 +164,22 @@ enum NetEnvCollector {
         )
     }
 
+    static func vpnDefaultRoute(for path: NWPath, hasVpn: Bool) -> Bool? {
+        let activeInterfaces = path.availableInterfaces
+            .filter { path.usesInterfaceType($0.type) }
+            .map(\.name)
+        return VpnRouteClassifier.inferDefaultRoute(
+            hasVpn: hasVpn,
+            usesOtherInterface: path.usesInterfaceType(.other),
+            activeInterfaceNames: activeInterfaces
+        )
+    }
+
     /// A scoped tunnel is a VPN hint. System services can also create utun interfaces.
     static func vpnActive() -> Bool {
         guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
               let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }
-        let prefixes = ["tap", "tun", "ppp", "ipsec", "utun"]
-        return scoped.keys.contains { key in prefixes.contains { key.hasPrefix($0) } }
+        return scoped.keys.contains { VpnRouteClassifier.isTunnelInterfaceName($0) }
     }
 
     /// "iPad13,4" style hardware identifier.

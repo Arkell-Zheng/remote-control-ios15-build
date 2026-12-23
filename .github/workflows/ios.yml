@@ -8,8 +8,34 @@ on:
         type: string
         default: macos-26-intel
         required: true
+      test_windows_host:
+        description: Test Windows window snapshots, touch and controller input
+        type: boolean
+        default: false
 
 jobs:
+  windows-host:
+    if: inputs.test_windows_host
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test window snapshots and input without hardware
+        shell: bash
+        run: |
+          set -eo pipefail
+          for test in unchanged_window_subscription_requests_another_snapshot \
+                      touch_keeps_ids_through_partial_lift_and_rejects_stale_streams \
+                      unsafe_touch_desktop_discards_contacts_until_a_fresh_down \
+                      axis_deadzone_and_normalization trigger_normalization button_bitmask_mapping \
+                      rumble_gate_preserves_start_and_stop_but_throttles_strength_changes; do
+            cargo test --locked -p remote-control --bin remote-control "$test" | tee "$RUNNER_TEMP/host-test.log"
+            grep -q '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/host-test.log"
+          done
+
   ios:
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     env:
@@ -79,7 +105,8 @@ jobs:
       - name: Rust tests
         run: |
           cargo test --locked -p rc-proto -p rc-stream -p rc-ios
-          cargo test --locked -p rc-android --lib
+          cargo test --locked -p rc-net --test layer0_invariants
+          cargo test --locked -p rc-mobile -p rc-viewer -p rc-android --lib
 
       - name: Generate Xcode project
         run: |
@@ -110,7 +137,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Build RcCore.xcframework (Rust engine)
+      - name: Install pinned protobuf compiler for EasyTier
+        timeout-minutes: 8
+        run: bash apps/rc-ios/scripts/install-protoc-ci.sh
+
+      - name: Checkout EasyTier core
+        uses: actions/checkout@v4
+        with:
+          repository: Peteroooooooo/rc-easytier-plugin
+          ref: d40da93284aceb21f227b778691faa5fad124e4d
+          path: .easytier-src
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-easytier
+          workspaces: .easytier-src -> target
+          cache-on-failure: true
+
+      - name: Build RcCore & RcEasyTier xcframeworks (Rust engine)
+        env:
+          RC_EASYTIER_DIR: ${{ github.workspace }}/.easytier-src
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA

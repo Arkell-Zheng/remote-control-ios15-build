@@ -57,13 +57,37 @@ typedef struct RcCallbacks {
     void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
     void (*on_file_pending)(void *ctx, const char *json);
     void (*on_file_transfers_updated)(void *ctx, const char *json);
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    void (*on_relative_mouse)(void *ctx, uint64_t session_token, bool active);
+    /// Optional. Host reply for an Auto-IME tap/probe (seq == 0 && field == 0 clears state).
+    void (*on_ime_target)(void *ctx, uint64_t session_token, uint32_t seq, uint32_t field);
+    /// Optional. Host lock screen state and whether remote unlock is allowed.
+    void (*on_lock_state)(void *ctx, uint64_t session_token, bool locked, bool can_unlock);
+    /// Optional. Outcome of a remote unlock request (reason: UNLOCK_*).
+    void (*on_unlock_result)(void *ctx, uint64_t session_token, bool ok, uint8_t reason);
+    void (*on_touch_capability)(void *ctx, uint64_t session_token, bool supported);
+    void (*on_gamepad_rumble)(void *ctx, uint64_t session_token, int32_t slot, int32_t large_motor, int32_t small_motor);
+    void (*on_gamepad_driver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
 } RcCallbacks;
 
+typedef struct RcTouchContact {
+    uint8_t id, phase;
+    uint16_t x, y;
+} RcTouchContact;
+
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 28 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #endif
+
+/// All active and ending contacts, ids 0..9, phase 1 down / 2 move / 3 up / 4 cancel. Empty cancels all.
+void rc_send_touch_frame(uint64_t session_token, const RcTouchContact *contacts, size_t count);
+void rc_send_gamepad_state(uint64_t session_token, uint8_t slot, uint8_t active_mask, uint16_t buttons,
+                           uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
+void rc_install_gamepad_driver(uint64_t session_token);
 
 void rc_string_free(char *s);
 
@@ -101,6 +125,10 @@ void rc_on_background(void);
 char *rc_diagnose_network(const char *net_info_json, const char *platform);
 /// Returns JSON {"ok":bool,"kind":str,"message":str,"device_id":str|null}.
 char *rc_paste_code(const char *text);
+/// Decodes an EasyTier room code (`rcet1:…`) into JSON `{"n":str,"s":str,"p":[str]}`, or "" if invalid.
+char *rc_decode_room(const char *code);
+/// Sets or clears (when empty) the built-in EasyTier room code (`rcet1:…`).
+bool rc_set_easytier(const char *code);
 /// Returns "" on success, otherwise the error text.
 /// screen_w/screen_h are physical pixels; screen_hz is the screen's refresh-rate limit.
 /// watch_windows: 0 off, 1 list and icons, 2 list, icons and thumbnails.
@@ -110,6 +138,10 @@ char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, 
                  uint64_t session_token, const char *display_override);
 /// Confirms a presented picture from the requested initial display and releases the input gate.
 bool rc_confirm_initial_display(uint64_t session_token);
+/// Advertises whether this device supports hardware HEVC decoding before connecting.
+void rc_set_hevc_supported(bool supported);
+/// Requests an in-session fallback from HEVC to H.264 on decoder failure.
+bool rc_fallback_to_h264(uint64_t session_token);
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
@@ -125,6 +157,9 @@ void rc_toggle_host_audio_mute(void);
 void rc_set_audio_options(bool lossless, int32_t channels);
 /// hwnd 0 returns to the entire desktop.
 void rc_focus_window(uint64_t hwnd);
+void rc_move_window_to_monitor(uint64_t hwnd, int32_t monitor);
+void rc_set_monitor_dpi(const char *monitor_id, uint16_t dpi_percent);
+void rc_set_remember_monitor_dpi(const char *id_hex, uint64_t session_token, bool enabled);
 /// One-shot raise on the matching session; its monitor reports do not update the saved display.
 void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
 /// Resume normal preference tracking after a same-capture raise has been confirmed.
@@ -136,6 +171,10 @@ void rc_install_virtual_display_driver(void);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_set_privacy_overlay(const char *id_hex, bool overlay);
+/// After a failed connection, change physical screen-off to overlay without disabling auto-privacy.
+bool rc_retry_privacy_with_overlay(const char *id_hex);
+void rc_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
+void rc_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);
@@ -145,12 +184,15 @@ void rc_send_mouse_move(int32_t x, int32_t y);
 void rc_send_mouse_delta(int32_t dx, int32_t dy);
 /// button: 0 left, 1 right, 2 middle, 3/4 side.
 void rc_send_mouse_button(int32_t button, bool down);
+void rc_ime_tap_up(uint64_t session_token, uint32_t seq);
+void rc_ime_probe(uint64_t session_token, uint32_t seq, float x, float y);
 void rc_send_pen(int32_t phase, int32_t x, int32_t y, int32_t pressure, int32_t tilt_x, int32_t tilt_y, int32_t flags);
 /// delta: 120 per notch, positive = up (or right when horizontal).
 void rc_send_wheel(int32_t delta, bool horizontal);
 /// scan: PC set 1 scan code, 0xE0xx for extended keys.
 void rc_send_key(int32_t scan, bool down);
 void rc_send_text(const char *text);
+void rc_send_unlock(const char *secret, bool is_pin, bool auto_unlock);
 void rc_release_all(void);
 /// Sends local clipboard data to the host (format: 1 = UTF-8 text, 2 = PNG image).
 void rc_send_clipboard(uint8_t format, const uint8_t *data, size_t len);

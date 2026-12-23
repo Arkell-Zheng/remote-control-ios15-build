@@ -28,6 +28,9 @@ def verify(path, version, build):
         executable = info["CFBundleExecutable"]
         if not executable or "/" in executable or archive.getinfo(root + executable).file_size == 0:
             raise ValueError("App executable missing or empty")
+        et_bin = root + "Frameworks/RcEasyTier.framework/RcEasyTier"
+        if archive.getinfo(et_bin).file_size == 0:
+            raise ValueError("Built-in EasyTier framework binary is empty")
     with path.open("rb") as stream:
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

@@ -13,6 +13,8 @@ final class FeedbackPrefsTests: XCTestCase {
         XCTAssertEqual(prefs.uiHaptic, .medium)
         XCTAssertTrue(prefs.showScrollWheel)
         XCTAssertTrue(prefs.showPanWheel)
+        XCTAssertFalse(prefs.threeFingerAutoIme)
+        XCTAssertFalse(prefs.tapTextAutoIme)
     }
 
     func testHapticLevelCyclesLinearly() {
@@ -31,6 +33,8 @@ final class FeedbackPrefsTests: XCTestCase {
         prefs.uiHaptic = .strong
         prefs.showScrollWheel = false
         prefs.showPanWheel = false
+        prefs.threeFingerAutoIme = true
+        prefs.tapTextAutoIme = true
         XCTAssertFalse(prefs.isDefault)
 
         let data = try JSONEncoder().encode(prefs)

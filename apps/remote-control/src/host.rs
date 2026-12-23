@@ -1332,8 +1332,10 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             wait_or_wake(&sh, Duration::from_millis(80));
             continue;
         }
+        let refresh = sh.win_watch_refresh.swap(false, Ordering::AcqRel);
         let list = crate::winlist::enumerate(&mons);
-        let list_changed = last.as_ref() != Some(&list);
+        // A returning hub needs a fresh list even if the window handles have not changed.
+        let list_changed = refresh || resumed_full || last.as_ref() != Some(&list);
         if list_changed && out.send((generation, None, Msg::Windows { list: list.clone() })).is_err() {
             return;
         }
@@ -3098,6 +3100,19 @@ mod tests {
         drop(rx);
         assert!(super::enqueue_display(&tx, &out, Msg::SetPrivacyScreen { on: true, prefer_physical: false }).is_err());
         assert!(!out.permits(out.generation()));
+    }
+
+    #[test]
+    fn unchanged_window_subscription_requests_another_snapshot() {
+        use super::{Ordering, PipeShared};
+        let sh = PipeShared::default();
+        for mode in [crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_LIST] {
+            sh.set_win_watch_mode(mode);
+            assert!(sh.win_watch_refresh.swap(false, Ordering::AcqRel));
+            assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
+        }
+        sh.set_win_watch_mode(crate::proto::WIN_WATCH_OFF);
+        assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
     }
 
     #[test]

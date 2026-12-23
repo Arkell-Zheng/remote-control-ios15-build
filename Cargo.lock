@@ -4861,6 +4861,7 @@ dependencies = [
  "anyhow",
  "libc",
  "rc-mobile",
+ "rc-proto",
  "rc-viewer",
  "serde_json",
  "tracing",

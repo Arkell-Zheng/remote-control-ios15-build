@@ -7,6 +7,7 @@ import UIKit
 struct SessionToolbar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
+    let gamepads: GamepadController
     let keyBarOpen: Bool
     let dimmed: Bool
     let isStreaming: Bool
@@ -204,7 +205,7 @@ struct SessionToolbar: View {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
-                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
+                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry, isEnglish: model.isEnglish)
             }
             if model.phase == .connected || model.hasNoDisplay {
                 SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
@@ -217,17 +218,25 @@ struct SessionToolbar: View {
             }
             if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
                 Section {
-                    Button {
-                        lockMouseAfterDismiss = true
-                        hideOptions()
-                    } label: {
-                        Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
+                    if screen.mouseLockPaused {
+                        Button(action: screen.cancelPausedMouseLock) {
+                            Label(model.tr("取消鼠标自动恢复", "Cancel Mouse Lock Resume"), systemImage: "lock.open")
+                        }
+                    } else {
+                        Button {
+                            lockMouseAfterDismiss = true
+                            hideOptions()
+                        } label: {
+                            Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
+                        }
                     }
                 } footer: {
-                    Text(model.tr("发送相对位移，不受屏幕边缘限制。按 Esc 或轻点解锁按钮退出。", "Send relative movement without screen edges. Press Esc or tap Unlock Mouse to exit."))
+                    Text(model.tr("短按 Esc 发送到电脑，长按 1 秒或轻点「解锁鼠标」退出锁定。游戏光标重新出现时会暂停手动锁定。",
+                                  "Tap Esc to send it to the computer. Hold for 1 second or tap Unlock Mouse to release. Manual capture pauses when the game cursor returns."))
                 }
             }
             if model.phase == .connected {
+                SessionInputSection(model: model, gamepads: gamepads)
                 SessionAudioSection(model: model)
                 SessionClipboardSection(model: model)
             }
@@ -287,15 +296,21 @@ struct SessionToolbar: View {
     // MARK: - State
 
     private var touchModeName: String {
-        model.touchMode == .trackpad ? "触控板" : "直触"
+        switch model.touchMode {
+        case .trackpad: return model.tr("触控板", "Trackpad")
+        case .direct: return model.tr("直触", "Direct")
+        case .native: return model.tr("多点触控", "Multi-Touch")
+        }
     }
 
     private var touchModeSymbol: String {
-        model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
+        if model.touchMode == .native { return "hand.draw" }
+        return model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
     }
 
     private var touchModeHint: String {
-        model.touchMode == .trackpad ? "轻点切换为直触" : "轻点切换为触控板"
+        if model.touchMode == .native { return model.tr("退出原生多点触控", "Exit native multi-touch") }
+        return model.touchMode == .trackpad ? model.tr("轻点切换为直触", "Switch to direct touch") : model.tr("轻点切换为触控板", "Switch to trackpad")
     }
 
     /// Accent glass on the keyboard button while the key bar is open: the one tinted control.
@@ -411,7 +426,11 @@ struct SessionToolbar: View {
     private func toggleTouchMode() {
         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
         onTouch()
-        model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
+        if model.touchMode == .native {
+            model.setTouchMode(model.defaultTouchMode)
+        } else {
+            model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
+        }
     }
 
     private func resetZoom() {
@@ -447,13 +466,14 @@ private struct ZoomResetControl: View {
 private struct SessionOptionsReadout: View {
     let streamSize: CGSize
     @ObservedObject var telemetry: SessionTelemetry
+    let isEnglish: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
             Text(metricsLine)
             if telemetry.isVpnDegraded {
-                Text("检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
+                Text(isEnglish ? "VPN detected. Set relay domains to DIRECT in your proxy app or use rule mode." : "检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -468,7 +488,8 @@ private struct SessionOptionsReadout: View {
     private var metricsLine: String {
         let stats = telemetry.stats
         var parts = ["\(stats.fps)\u{00A0}fps", "\(stats.rttMs)\u{00A0}ms"]
-        if !stats.pathLabel.isEmpty { parts.append(stats.pathLabel) }
+        let path = stats.pathLabel(isEnglish: isEnglish)
+        if !path.isEmpty { parts.append(path) }
         return parts.joined(separator: " · ")
     }
 }

@@ -3,12 +3,23 @@
 A controller app for iPhone and iPad, ported from the Android app (`apps/rc-android`). It
 controls a Windows PC running `remote-control.exe`; the phone or tablet is only the controller.
 
-The network engine is the same Rust code as on Android: `crates/rc-ios` puts a C ABI over the
-engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC session, input). The UI
-is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
-Use the **v1.0.4+ (or v0.5.7+) Windows host** with iOS 0.5.6. Upstream removed legacy message layouts and
-native touch injection in this protocol revision. Compatibility with v0.5.6 or older hosts
-is not guaranteed; upgrading the iOS app does not upgrade the PC.
+The network engine is shared with Android: `crates/rc-ios` puts a C ABI over `rc-mobile` and
+`rc-viewer` (LAN discovery, handshake, QUIC session and input). SwiftUI + UIKit display video
+through VideoToolbox and `AVSampleBufferDisplayLayer`. Use a current Windows host; upgrading
+the app does not upgrade the PC. Feature availability depends on host-reported capabilities.
+
+## Input additions (iOS 1.3.7)
+
+- More Options → Native Multi-Touch forwards up to ten fingers on a supported stream. Pinch
+  and multi-finger gestures then belong to Windows, not local zoom or keyboard shortcuts.
+  Tap the toolbar mode button to return to the previous mouse-based mode. Pencil remains separate.
+- More Options → Game Controllers shows up to four extended Bluetooth or USB controllers.
+  Windows needs ViGEmBus. Installation requires explicit confirmation; controller input pauses
+  while the sheet is open. Rumble uses the controller's available haptic localities.
+- In the keyboard shortcut row, tap Draft to switch to Direct. Only committed text is sent;
+  marked text stays local. Return and empty Backspace go to the host. Switching back restores
+  the unsent draft. A remote click discards pending Direct composition.
+- See [input acceptance checks](TESTING-INPUT.md) for hardware and compatibility cases.
 
 ## Cumulative iOS version history
 
@@ -81,11 +92,14 @@ launch iOS asks for that permission; without it only connection codes work.
 ## Build
 
 Needs macOS with Xcode 26 SDK (for Liquid Glass `#available(iOS 26.0, *)` APIs; deployment
-target remains iOS 16.0), [rustup](https://rustup.rs) and
-[XcodeGen](https://github.com/yonaskolb/XcodeGen):
+target remains iOS 16.0), [rustup](https://rustup.rs), `protoc` (`brew install protobuf`) and
+[XcodeGen](https://github.com/yonaskolb/XcodeGen). The app links the bundled EasyTier core even
+when mesh networking is turned off. Use a separate checkout of
+[rc-easytier-plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) at the revision pinned
+in the iOS workflow, next to this checkout or at `RC_EASYTIER_DIR`:
 
 ```sh
-apps/rc-ios/scripts/build-core.sh          # Rust engine -> apps/rc-ios/build/RcCore.xcframework
+apps/rc-ios/scripts/build-core.sh          # Builds RcCore.xcframework and RcEasyTier.xcframework
 cd apps/rc-ios && xcodegen generate        # -> RemoteControl.xcodeproj
 open RemoteControl.xcodeproj               # pick your team under Signing, then run
 ```
@@ -94,9 +108,9 @@ open RemoteControl.xcodeproj               # pick your team under Signing, then 
 `x86_64-apple-ios` on Intel Macs); override with `IOS_SIM_TARGET=...` if needed.
 
 The `iOS` GitHub Actions workflow runs Rust tests, runs Swift logic tests (`RemoteControlLogicTests`
-scheme) on a simulator, builds `RcCore.xcframework`, and uploads an unsigned `remote-control.ipa`
+scheme) on a simulator, builds both frameworks, and uploads an unsigned `remote-control.ipa`
 as the `remote-control-ios-unsigned` artifact. Verify the downloaded file with
-`python3 -I scripts/verify-ipa.py <ipa> 0.5.6 <run-number>` from this directory.
+`python3 -I scripts/verify-ipa.py <ipa> <marketing-version> <run-number>` from this directory.
 For device/host acceptance scenarios, see the [session recovery and display switching checklist](TESTING-SESSION.md),
 [the 0.5.0 test checklist](TESTING-0.5.0.md), and [the QR scanner checklist](TESTING-QR.md).
 

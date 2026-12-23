@@ -6,15 +6,42 @@ import UIKit
 final class MouseLockController: UIViewController {
     weak var screen: RemoteScreenView?
     private let mouse: GCMouse
+    private let automatic: Bool
     private var capture: RelativeMouseInput?
     private var requesting = true
     private var timeout: DispatchWorkItem?
+    private var escapeHold: DispatchWorkItem?
     private let isCurrentSession: () -> Bool
-    var didFinish: () -> Void = {}
+    var didFinish: (_ userInitiated: Bool) -> Void = { _ in }
 
-    init(screen: RemoteScreenView, mouse: GCMouse, isCurrentSession: @escaping () -> Bool) {
+    func beginEscapeHold() {
+        guard requesting, escapeHold == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.requesting, self.isCurrentSession() else { return }
+            self.stop(userInitiated: true)
+        }
+        escapeHold = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    var escapeHeld: Bool { escapeHold != nil }
+
+    func endEscapeHold() {
+        guard let work = escapeHold else { return }
+        work.cancel()
+        escapeHold = nil
+        if requesting { screen?.scheduleMouseLockSync() }
+    }
+
+    init(
+        screen: RemoteScreenView,
+        mouse: GCMouse,
+        automatic: Bool = false,
+        isCurrentSession: @escaping () -> Bool
+    ) {
         self.screen = screen
         self.mouse = mouse
+        self.automatic = automatic
         self.isCurrentSession = isCurrentSession
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
@@ -40,7 +67,7 @@ final class MouseLockController: UIViewController {
         config.cornerStyle = .capsule
         exit.configuration = config
         exit.translatesAutoresizingMaskIntoConstraints = false
-        exit.addTarget(self, action: #selector(stop), for: .touchUpInside)
+        exit.addTarget(self, action: #selector(stopByUser), for: .touchUpInside)
         view.addSubview(exit)
         NSLayoutConstraint.activate([
             exit.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
@@ -49,8 +76,8 @@ final class MouseLockController: UIViewController {
         ])
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lockChanged), name: UIPointerLockState.didChangeNotification, object: nil)
-        center.addObserver(self, selector: #selector(stop), name: UIApplication.willResignActiveNotification, object: nil)
-        center.addObserver(self, selector: #selector(stop), name: .GCMouseDidDisconnect, object: mouse)
+        center.addObserver(self, selector: #selector(stopBySystem), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(stopBySystem), name: .GCMouseDidDisconnect, object: mouse)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -62,8 +89,10 @@ final class MouseLockController: UIViewController {
         guard capture == nil, requesting else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.capture == nil else { return }
-            self.screen?.reportLockUnavailable()
-            self.stop()
+            if !self.automatic {
+                self.screen?.reportLockUnavailable()
+            }
+            self.stop(userInitiated: self.automatic)
         }
         timeout = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -83,43 +112,57 @@ final class MouseLockController: UIViewController {
                 }) { [weak self] in self?.maySend == true }
                 if capture != nil { timeout?.cancel() }
             }
-        } else if capture != nil { stop() }
-    }
-
-    @objc func stop() {
-        guard requesting else { return }
-        finishCapture()
-        dismiss(animated: false) { [weak screen] in
-            guard screen?.canCaptureMouse == true else { return }
-            _ = screen?.becomeFirstResponder()
+        } else if capture != nil {
+            let userReleased = isCurrentSession() && screen?.canCaptureMouse == true
+            stop(userInitiated: userReleased)
         }
     }
 
-    private func finishCapture() {
+    @objc private func stopByUser() {
+        stop(userInitiated: true)
+    }
+
+    @objc private func stopBySystem() {
+        stop(userInitiated: false)
+    }
+
+    func stop(userInitiated: Bool = false) {
+        guard requesting else { return }
+        finishCapture(userInitiated: userInitiated)
+        dismiss(animated: false) { [weak screen] in
+            guard screen?.canCaptureMouse == true else { return }
+            _ = screen?.becomeFirstResponder()
+            screen?.scheduleMouseLockSync()
+        }
+    }
+
+    private func finishCapture(userInitiated: Bool) {
         guard requesting else { return }
         requesting = false
+        endEscapeHold()
         timeout?.cancel()
         NotificationCenter.default.removeObserver(self)
         capture?.stop(releaseButtons: isCurrentSession())
         capture = nil
         setNeedsUpdateOfPrefersPointerLocked()
-        didFinish()
+        didFinish(userInitiated)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        finishCapture()
+        finishCapture(userInitiated: false)
     }
 
-    // Esc 留在本地用于解锁，其余键沿用普通会话的扫描码、组合键和连发逻辑。
+    // Let the screen handle the whole batch, including modifiers and the Esc hold timer.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { stop(); return }
         if maySend { screen?.pressesBegan(presses, with: event) }
     }
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { endEscapeHold() }
         if maySend { screen?.pressesEnded(presses, with: event) }
     }
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { endEscapeHold() }
         if maySend { screen?.pressesCancelled(presses, with: event) }
     }
 }

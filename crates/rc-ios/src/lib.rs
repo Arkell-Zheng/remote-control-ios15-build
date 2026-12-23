@@ -95,9 +95,31 @@ pub struct RcCallbacks {
     pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
     pub on_file_pending: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
     pub on_file_transfers_updated: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    pub on_relative_mouse: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, active: bool)>,
+    /// Optional. Host reply for an Auto-IME tap/probe (`seq == 0 && field == 0` clears state).
+    pub on_ime_target: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, seq: u32, field: u32)>,
+    /// Optional. Host lock screen state and whether remote unlock is permitted.
+    pub on_lock_state: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, locked: bool, can_unlock: bool)>,
+    /// Optional. Outcome of a remote unlock request (`reason`: `UNLOCK_*`).
+    pub on_unlock_result: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, ok: bool, reason: u8)>,
+    pub on_touch_capability: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool)>,
+    pub on_gamepad_rumble: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, slot: i32, large_motor: i32, small_motor: i32)>,
+    pub on_gamepad_driver_status: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 28 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 35 * size_of::<usize>());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RcTouchContact {
+    pub id: u8,
+    pub phase: u8,
+    pub x: u16,
+    pub y: u16,
+}
+
+const _: () = assert!(size_of::<RcTouchContact>() == 6);
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -330,6 +352,52 @@ impl Callback for CCallback {
         let cb = self.current();
         let Some(callback) = cb.on_host_mac else { return };
         callback(cb.ctx, session_token, mac);
+    }
+
+    fn on_touch_capability(&self, token: u64, supported: bool) {
+        let cb = self.current();
+        if let Some(call) = cb.on_touch_capability { call(cb.ctx, token, supported); }
+    }
+
+    fn on_gamepad_rumble(&self, token: u64, slot: i32, large: i32, small: i32) {
+        let cb = self.current();
+        if let Some(call) = cb.on_gamepad_rumble { call(cb.ctx, token, slot, large, small); }
+    }
+
+    fn on_gamepad_driver_status(&self, token: u64, status: i32, error: &str) {
+        let cb = self.current();
+        if let Some(call) = cb.on_gamepad_driver_status {
+            let error = cs(error);
+            call(cb.ctx, token, status, error.as_ptr());
+        }
+    }
+
+    fn on_relative_mouse(&self, session_token: u64, active: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_relative_mouse {
+            callback(cb.ctx, session_token, active);
+        }
+    }
+
+    fn on_ime_target(&self, session_token: u64, seq: u32, field: u32) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_ime_target {
+            callback(cb.ctx, session_token, seq, field);
+        }
+    }
+
+    fn on_lock_state(&self, session_token: u64, locked: bool, can_unlock: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_lock_state {
+            callback(cb.ctx, session_token, locked, can_unlock);
+        }
+    }
+
+    fn on_unlock_result(&self, session_token: u64, ok: bool, reason: u8) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_unlock_result {
+            callback(cb.ctx, session_token, ok, reason);
+        }
     }
 }
 
@@ -714,6 +782,35 @@ pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
     })
 }
 
+/// Decodes an EasyTier room code (`rcet1:…`) into JSON `{"n":str,"s":str,"p":[str]}`.
+/// Returns an empty string if the code is invalid.
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_decode_room(code: *const c_char) -> *mut c_char {
+    ffi(|| out(""), || {
+        let code = unsafe { rstr(code) };
+        let json = rc_mobile::easytier_plugin::decode_room(&code)
+            .ok()
+            .and_then(|r| serde_json::to_string(&r).ok())
+            .unwrap_or_default();
+        out(&json)
+    })
+}
+
+/// Sets or clears (when empty) the built-in EasyTier room code (`rcet1:…`).
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_easytier(code: *const c_char) -> bool {
+    ffi(|| false, || {
+        let code = unsafe { rstr(code) };
+        get_engine().is_some_and(|eng| eng.set_easytier(&code).is_ok())
+    })
+}
+
 /// Returns an empty string on success, otherwise the error text.
 ///
 /// # Safety
@@ -753,6 +850,11 @@ pub unsafe extern "C" fn rc_connect(
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_confirm_initial_display(session_token: u64) -> bool {
     ffi(|| false, || get_engine().is_some_and(|eng| eng.confirm_initial_display(session_token)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_fallback_to_h264(session_token: u64) -> bool {
+    ffi(|| false, || get_engine().is_some_and(|eng| eng.fallback_to_h264(session_token)))
 }
 
 #[unsafe(no_mangle)]
@@ -827,6 +929,39 @@ pub extern "C" fn rc_focus_window(hwnd: u64) {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_move_window_to_monitor(hwnd: u64, monitor: i32) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.move_window_to_monitor(hwnd, monitor.clamp(0, 255) as u8);
+        }
+    })
+}
+
+/// # Safety
+/// `monitor_id` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_monitor_dpi(monitor_id: *const c_char, dpi_percent: u16) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(monitor_id) };
+        if let Some(eng) = get_engine() {
+            eng.set_monitor_dpi(id, dpi_percent);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_remember_monitor_dpi(id_hex: *const c_char, session_token: u64, enabled: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_remember_monitor_dpi(&id, session_token, enabled);
+        }
+    })
+}
+
 /// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
@@ -878,6 +1013,55 @@ pub extern "C" fn rc_set_quality(
                 auto_fps,
             );
         }
+    })
+}
+
+fn touch_frame(raw: &[RcTouchContact]) -> Option<rc_proto::proto::TouchFrame> {
+    use rc_proto::proto::{TouchContact, TouchFrame, MAX_TOUCH_CONTACTS};
+    if raw.len() > MAX_TOUCH_CONTACTS { return None; }
+    let mut contacts = Vec::with_capacity(raw.len());
+    for c in raw {
+        contacts.push(TouchContact { id: c.id, phase: c.phase.try_into().ok()?, x: c.x, y: c.y });
+    }
+    TouchFrame::new(contacts).ok()
+}
+
+/// # Safety
+/// For a nonzero count, `contacts` must point to that many initialized, aligned contacts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_touch_frame(session_token: u64, contacts: *const RcTouchContact, count: usize) {
+    ffi(|| (), || {
+        if session_token == 0 || count > rc_proto::proto::MAX_TOUCH_CONTACTS { return; }
+        let raw = if count == 0 { &[][..] } else {
+            if contacts.is_null() { return; }
+            unsafe { std::slice::from_raw_parts(contacts, count) }
+        };
+        if let (Some(frame), Some(eng)) = (touch_frame(raw), get_engine()) {
+            eng.send_session_touch_frame(session_token, frame);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_send_gamepad_state(
+    session_token: u64, slot: u8, active_mask: u8, buttons: u16,
+    lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16,
+) {
+    ffi(|| (), || {
+        if usize::from(slot) >= rc_proto::proto::MAX_GAMEPAD_SLOTS || active_mask > 15 { return; }
+        if active_mask != 0 && active_mask & (1 << slot) == 0 { return; }
+        if let Some(eng) = get_engine() {
+            eng.send_session_gamepad_state(session_token, rc_proto::proto::GamepadState {
+                slot, active_mask, buttons, lt, rt, lx, ly, rx, ry,
+            });
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_install_gamepad_driver(session_token: u64) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() { eng.install_session_gamepad_driver(session_token); }
     })
 }
 
@@ -1020,6 +1204,20 @@ macro_rules! engine_call {
 }
 
 /// # Safety
+/// `secret` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_unlock(secret: *const c_char, is_pin: bool, auto_unlock: bool) {
+    ffi(|| (), || {
+        let secret = unsafe { rstr(secret) };
+        if !secret.is_empty()
+            && let Some(eng) = get_engine()
+        {
+            eng.send_unlock(secret, is_pin, auto_unlock);
+        }
+    })
+}
+
+/// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
@@ -1028,6 +1226,16 @@ pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
         if let Some(eng) = get_engine() {
             eng.set_auto_privacy(&id, on);
         }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_retry_privacy_with_overlay(id_hex: *const c_char) -> bool {
+    ffi(|| false, || {
+        let id = unsafe { rstr(id_hex) };
+        get_engine().is_some_and(|eng| eng.retry_privacy_with_overlay(&id))
     })
 }
 
@@ -1043,6 +1251,33 @@ pub unsafe extern "C" fn rc_set_privacy_overlay(id_hex: *const c_char, overlay: 
     })
 }
 
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_lock_on_disconnect(&id, session_token, on);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.send_lock_on_disconnect(&id, session_token, on);
+        }
+    })
+}
+
+engine_call!(rc_set_hevc_supported(supported: bool) => set_hevc_supported);
+engine_call!(rc_ime_tap_up(session_token: u64, seq: u32) => ime_tap_up);
+engine_call!(rc_ime_probe(session_token: u64, seq: u32, x: f32, y: f32) => ime_probe);
 engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
 engine_call!(rc_set_privacy_screen(on: bool) => set_privacy_screen);
 engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
@@ -1062,6 +1297,20 @@ string_call!(rc_retry_device => retry_device);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_bridge_preserves_edges_and_rejects_invalid_frames_atomically() {
+        let one = RcTouchContact { id: 9, phase: 1, x: 0, y: u16::MAX };
+        let two = RcTouchContact { id: 0, phase: 3, ..one };
+        let frame = touch_frame(&[one, two]).unwrap();
+        assert_eq!(frame.contacts()[0].y, u16::MAX);
+        assert_eq!(frame.contacts()[1].phase, rc_proto::proto::TouchPhase::Up);
+        assert!(touch_frame(&[]).unwrap().contacts().is_empty());
+        assert!(touch_frame(&[one, one]).is_none());
+        assert!(touch_frame(&[one, RcTouchContact { phase: 5, ..two }]).is_none());
+        assert!(touch_frame(&[RcTouchContact { id: 10, ..two }]).is_none());
+        assert!(touch_frame(&[two; 11]).is_none());
+    }
 
     #[test]
     fn callbacks_follow_c_header_order() {
@@ -1095,6 +1344,13 @@ mod tests {
             offset_of!(RcCallbacks, on_host_mac),
             offset_of!(RcCallbacks, on_file_pending),
             offset_of!(RcCallbacks, on_file_transfers_updated),
+            offset_of!(RcCallbacks, on_relative_mouse),
+            offset_of!(RcCallbacks, on_ime_target),
+            offset_of!(RcCallbacks, on_lock_state),
+            offset_of!(RcCallbacks, on_unlock_result),
+            offset_of!(RcCallbacks, on_touch_capability),
+            offset_of!(RcCallbacks, on_gamepad_rumble),
+            offset_of!(RcCallbacks, on_gamepad_driver_status),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1206,6 +1462,13 @@ mod tests {
             on_host_mac: None,
             on_file_pending: None,
             on_file_transfers_updated: None,
+            on_relative_mouse: None,
+            on_ime_target: None,
+            on_lock_state: None,
+            on_unlock_result: None,
+            on_touch_capability: None,
+            on_gamepad_rumble: None,
+            on_gamepad_driver_status: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

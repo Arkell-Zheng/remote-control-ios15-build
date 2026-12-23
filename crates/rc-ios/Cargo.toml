@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 anyhow = "1.0.104"
 rc-mobile = { path = "../rc-mobile" }
+rc-proto = { path = "../rc-proto" }
 rc-viewer = { path = "../rc-viewer" }
 serde_json = "1"
 

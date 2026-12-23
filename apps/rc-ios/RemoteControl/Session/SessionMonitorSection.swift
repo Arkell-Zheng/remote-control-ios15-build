@@ -7,6 +7,11 @@ struct SessionMonitorSection: View {
     let onCreate: () -> Void
 
     @State private var pendingRemoval: MonitorInfo?
+    @State private var showPrivacyDriverHint = false
+
+    private var activeDpiMonitor: MonitorInfo? {
+        model.monitors.first { $0.index == model.currentMonitor && $0.supportsDpiScaling }
+    }
 
     var body: some View {
         if !model.hostMac || model.vdriverStatus == .installed || !model.monitors.isEmpty || model.vdisplayError != nil {
@@ -57,6 +62,12 @@ struct SessionMonitorSection: View {
                 }
             }
         }
+        if let dpiMonitor = activeDpiMonitor {
+            dpiScalingSection(for: dpiMonitor)
+        }
+        if let record = model.shortcutCatalog.computers.first(where: { $0.host == model.activeDevice?.id }) {
+            shortcutSection(for: record)
+        }
         Section {
             Button(action: model.togglePrivacyScreen) {
                 HStack(spacing: Theme.Spacing.m) {
@@ -96,10 +107,7 @@ struct SessionMonitorSection: View {
                     }
                 }
             }
-            .disabled(
-                model.pendingPrivacy != nil
-                    || (!model.canTogglePrivacy && !needsVirtualDriverForPrivacy)
-            )
+            .disabled(model.pendingPrivacy != nil || !model.canTogglePrivacy)
 
             if !model.hostMac {
                 VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -124,6 +132,10 @@ struct SessionMonitorSection: View {
                         overlayTitle: model.tr("黑屏遮罩", "Black Overlay"),
                         physicalTitle: model.tr("物理熄屏", "Physical Off"),
                         onSelect: { overlay in
+                            if !overlay && !model.vdisplayPreferences.canSelectPhysicalPrivacy(driver: model.vdriverStatus) {
+                                showPrivacyDriverHint = true
+                                return
+                            }
                             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                             model.setPrivacyOverlay(overlay)
                         }
@@ -145,10 +157,42 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
             }
+            .disabled(!model.privacyAllowed || (!model.vdisplayPreferences.autoPrivacy &&
+                !model.vdisplayPreferences.canEnableAutoPrivacy(hostMac: model.hostMac, driver: model.vdriverStatus)))
+
+            Toggle(
+                isOn: Binding(
+                    get: { model.privacyScreen || model.vdisplayPreferences.lockOnDisconnect },
+                    set: { model.setLockOnDisconnect($0) }
+                )
+            ) {
+                Label(model.tr("断开连接时自动锁屏", "Lock on Disconnect"), systemImage: "lock.fill")
+            }
+            .disabled(!model.privacyAllowed || model.privacyScreen || model.phase != .connected)
+
+            if model.remoteLocked && model.remoteCanUnlock {
+                Button(action: model.triggerManualUnlock) {
+                    HStack {
+                        Label(model.tr("解锁电脑", "Unlock Computer"), systemImage: "lock.open.fill")
+                        Spacer()
+                        if !model.hasActiveUnlockCredential {
+                            Text(model.tr("未配置凭据", "Not Set"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
         } header: {
-            Text(model.tr("隐私屏", "Privacy Screen"))
+            Text(model.tr("隐私与安全", "Privacy & Security"))
         } footer: {
             Text(privacySectionFooter)
+        }
+        .alert(model.tr("物理熄屏需要虚拟显示驱动", "Physical Screen-Off Requires a Driver"), isPresented: $showPrivacyDriverHint) {
+            Button(model.tr("好", "OK"), role: .cancel) {}
+        } message: {
+            Text(model.tr("请先在电脑上安装虚拟显示驱动，或继续使用黑屏遮罩。已保留自动隐私设置。",
+                          "Install the virtual display driver on the computer or keep using Black Overlay. Auto-privacy has not changed."))
         }
         .confirmationDialog("关闭虚拟屏", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
             Button("关闭 \(monitor.title)", role: .destructive) {
@@ -162,6 +206,85 @@ struct SessionMonitorSection: View {
         }
     }
 
+    private func dpiScalingSection(for monitor: MonitorInfo) -> some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Spacing.xs) {
+                    dpiChip(
+                        title: model.tr("恢复默认", "Reset Default"),
+                        selected: false
+                    ) {
+                        model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: 0)
+                    }
+                    ForEach(monitor.dpiSteps, id: \.self) { step in
+                        dpiChip(
+                            title: "\(step)%",
+                            selected: monitor.dpiPercent == step
+                        ) {
+                            model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: step)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            Toggle(
+                isOn: Binding(
+                    get: { model.vdisplayPreferences.rememberMonitorDpi },
+                    set: { model.setRememberMonitorDpi($0) }
+                )
+            ) {
+                Label(model.tr("记住缩放比例", "Remember Scaling"), systemImage: "textformat.size")
+            }
+        } header: {
+            HStack {
+                Text(model.tr("显示缩放", "Display Scale"))
+                if let label = monitor.scaleLabel {
+                    Spacer()
+                    Text(label)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func dpiChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(selected ? Color.accentColor : Color.secondary.opacity(0.14))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.phase != .connected)
+    }
+
+    private func shortcutSection(for record: ShortcutComputerRecord) -> some View {
+        let available = model.monitors.filter { ShortcutWorkspace.monitor($0.displayID, in: model.monitors) != nil }
+        return Section {
+            Picker(model.tr("快捷入口默认显示器", "Shortcut Display"), selection: Binding(
+                get: { record.defaultDisplay ?? "" },
+                set: { model.setShortcutDefault($0.isEmpty ? nil : $0) }
+            )) {
+                Text(model.tr("跟随电脑主屏", "Host Primary Display")).tag("")
+                if let id = record.defaultDisplay, !available.contains(where: { $0.displayID == id }) {
+                    Text(model.tr("上次选择的显示器（不可用）", "Previous Display (Unavailable)")).tag(id)
+                }
+                ForEach(available) { monitor in
+                    Text(monitor.title).tag(monitor.displayID)
+                }
+            }
+        } footer: {
+            Text(model.tr("供 Siri、聚焦搜索与快捷指令打开电脑时使用，不会切换当前画面。",
+                          "Used when opening this computer from Siri, Spotlight or Shortcuts. This does not switch the current display."))
+        }
+    }
+
     private var displayedPrivacyOverlay: Bool {
         model.privacyScreen ? !model.privacyPhysical : model.vdisplayPreferences.privacyOverlay
     }
@@ -171,6 +294,9 @@ struct SessionMonitorSection: View {
     }
 
     private var privacyToggleSubtitle: String {
+        if !model.privacyAllowed && !model.privacyScreen {
+            return model.tr("当前会话没有隐私控制权限", "Privacy controls are unavailable for this session")
+        }
         if model.privacyScreen {
             return model.privacyPhysical
                 ? model.tr("点击恢复电脑物理屏幕", "Tap to restore host physical displays")
@@ -210,8 +336,8 @@ struct SessionMonitorSection: View {
             )
         }
         return model.tr(
-            "开启后隐藏电脑物理屏幕，仅在本设备显示，断开连接后自动恢复。",
-            "Hides the host's physical screens while connected and restores them automatically on disconnect."
+            "开启隐私屏后，断开连接时电脑会自动锁屏，再恢复显示。",
+            "While Privacy Screen is on, the computer locks before restoring its displays on disconnect."
         )
     }
 }
@@ -249,7 +375,7 @@ private struct PrivacyModeSegmentedControl: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: Theme.Size.hit)
                 .background {
                     if selected {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)

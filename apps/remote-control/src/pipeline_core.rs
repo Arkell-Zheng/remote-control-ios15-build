@@ -68,6 +68,8 @@ pub struct PipeShared {
     pub last_inject_ms: AtomicU64,
     /// On-demand window-watcher mode (`proto::WIN_WATCH_*`), woken immediately on change/stop.
     pub win_watch_mode: AtomicU8,
+    /// A new subscription needs a full snapshot even if its payload has not changed.
+    pub win_watch_refresh: AtomicBool,
     pub win_watch_wake: (Mutex<u64>, std::sync::Condvar),
     #[cfg(windows)]
     pub pause_wake: (Mutex<u64>, std::sync::Condvar),
@@ -100,6 +102,7 @@ impl Default for PipeShared {
             session_epoch: Instant::now(),
             last_inject_ms: AtomicU64::new(0),
             win_watch_mode: AtomicU8::new(crate::proto::WIN_WATCH_FULL),
+            win_watch_refresh: AtomicBool::new(false),
             win_watch_wake: (Mutex::new(0), std::sync::Condvar::new()),
             #[cfg(windows)]
             pause_wake: (Mutex::new(0), std::sync::Condvar::new()),
@@ -124,6 +127,9 @@ impl PipeShared {
 
     pub fn set_win_watch_mode(&self, mode: u8) {
         self.win_watch_mode.store(mode, Ordering::Relaxed);
+        if mode >= crate::proto::WIN_WATCH_LIST {
+            self.win_watch_refresh.store(true, Ordering::Release);
+        }
         self.wake_win_watch();
     }
 

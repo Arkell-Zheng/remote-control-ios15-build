@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Remote Control v1.3.4 · 交互演示</title>
-<meta name="description" content="Remote Control v1.3.4（iOS v0.6.0）：全平台 P2P 直连优先的远程桌面、终端与 AI Agent 跨设备控制工具，支持 Windows、macOS、Linux（Beta）、Android 与 iOS/iPadOS。支持 144 fps / 4:4:4、双向文件与文件夹互传、自定义快捷键与老板键、被控端静音音频直通、虚拟屏记忆恢复、隐私屏、Android 虚拟键鼠与 Xbox 360 手柄、iOS 画中画与 Apple Pencil 及自建 rc-relay 多中转切换。">
+<meta name="description" content="Remote Control v1.3.4（iOS v1.3.7）：全平台 P2P 直连优先的远程桌面、终端与 AI Agent 跨设备控制工具，支持 Windows、macOS、Linux（Beta）、Android 与 iOS/iPadOS。支持 144 fps / 4:4:4、双向文件与文件夹互传、自定义快捷键与老板键、被控端静音音频直通、虚拟屏记忆恢复、隐私屏、Android 虚拟键鼠与 Xbox 360 手柄、iOS 内置 EasyTier 组网、自动解锁、画中画与 Apple Pencil 及自建 rc-relay 多中转切换。">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Remote Control">
-<meta property="og:title" content="Remote Control v1.3.4 · 全平台 P2P 直连优先的远程桌面与 AI 跨设备控制">
-<meta property="og:description" content="基于 Rust 与 iroh，免账号、144 fps / 4:4:4；覆盖 Windows、macOS、Linux（Beta）、Android 与 iOS v0.6.0，支持双向文件/文件夹/文本互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、macOS 权限向导、iOS 画中画与 Apple Pencil 及自建 rc-relay 多中转故障切换。">
+<meta property="og:title" content="Remote Control v1.3.4 (iOS v1.3.7) · 全平台 P2P 直连优先的远程桌面与 AI 跨设备控制">
+<meta property="og:description" content="基于 Rust 与 iroh，免账号、144 fps / 4:4:4；覆盖 Windows、macOS、Linux（Beta）、Android 与 iOS v1.3.7，支持双向文件/文件夹/文本互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、macOS 权限向导、iOS 内置 EasyTier 组网、自动解锁、画中画与 Apple Pencil 及自建 rc-relay 多中转故障切换。">
 <meta property="og:url" content="https://peteroooooooo.github.io/remote-control/">
 <meta property="og:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Remote Control v1.3.4 (iOS v0.6.0) · Interactive Demo">
-<meta name="twitter:description" content="Cross-platform P2P-first remote desktop & AI Agent control for Windows, macOS, Linux (Beta), Android & iOS/iPadOS (v0.6.0): 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, iOS PiP & Apple Pencil, and self-hosted rc-relay.">
+<meta name="twitter:title" content="Remote Control v1.3.4 (iOS v1.3.7) · Interactive Demo">
+<meta name="twitter:description" content="Cross-platform P2P-first remote desktop & AI Agent control for Windows, macOS, Linux (Beta), Android & iOS/iPadOS (v1.3.7): 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, iOS built-in EasyTier mesh, Auto-Unlock, PiP & Apple Pencil, and self-hosted rc-relay.">
 <meta name="twitter:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices-en.png">
 <meta name="theme-color" content="#12141b" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f7fa" media="(prefers-color-scheme: light)">
@@ -566,12 +566,12 @@
 
   const TXT = {
     zh: {
-      title: 'Remote Control v1.3.4 · 交互演示',
-      metaDesc: 'Remote Control v1.3.4（iOS v0.6.0）：全平台 P2P 直连优先的远程桌面、终端与 AI Agent 跨设备控制工具，支持 Windows、macOS、Linux（Beta）、Android 与 iOS/iPadOS。支持 144 fps / 4:4:4、双向文件与文件夹互传、自定义快捷键与老板键、被控端静音音频直通、虚拟屏记忆恢复、隐私屏、Android 虚拟键鼠与 Xbox 360 手柄、iOS 画中画与 Apple Pencil 及自建 rc-relay 多中转切换。',
-      ogTitle: 'Remote Control v1.3.4 · 全平台 P2P 直连优先的远程桌面与 AI 跨设备控制',
-      ogDesc: '基于 Rust 与 iroh，免账号、144 fps / 4:4:4；覆盖 Windows、macOS、Linux（Beta）、Android 与 iOS v0.6.0，支持双向文件/文件夹/文本互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、macOS 权限向导、iOS 画中画与 Apple Pencil 及自建 rc-relay 多中转故障切换。',
-      twTitle: 'Remote Control v1.3.4 (iOS v0.6.0) · 交互演示',
-      twDesc: 'Windows、macOS、Linux（Beta）、Android 与 iOS v0.6.0 全平台远程桌面：144 fps / 4:4:4、双向文件/文件夹互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、iOS 画中画与 Apple Pencil、自建 rc-relay 多中转。',
+      title: 'Remote Control v1.3.4 (iOS v1.3.7) · 交互演示',
+      metaDesc: 'Remote Control v1.3.4（iOS v1.3.7）：全平台 P2P 直连优先的远程桌面、终端与 AI Agent 跨设备控制工具，支持 Windows、macOS、Linux（Beta）、Android 与 iOS/iPadOS。支持 144 fps / 4:4:4、双向文件与文件夹互传、自定义快捷键与老板键、被控端静音音频直通、虚拟屏记忆恢复、隐私屏、Android 虚拟键鼠与 Xbox 360 手柄、iOS 内置 EasyTier 组网、自动解锁、画中画与 Apple Pencil 及自建 rc-relay 多中转切换。',
+      ogTitle: 'Remote Control v1.3.4 (iOS v1.3.7) · 全平台 P2P 直连优先的远程桌面与 AI 跨设备控制',
+      ogDesc: '基于 Rust 与 iroh，免账号、144 fps / 4:4:4；覆盖 Windows、macOS、Linux（Beta）、Android 与 iOS v1.3.7，支持双向文件/文件夹/文本互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、macOS 权限向导、iOS 内置 EasyTier 组网、自动解锁、画中画与 Apple Pencil 及自建 rc-relay 多中转故障切换。',
+      twTitle: 'Remote Control v1.3.4 (iOS v1.3.7) · 交互演示',
+      twDesc: 'Windows、macOS、Linux（Beta）、Android 与 iOS v1.3.7 全平台远程桌面：144 fps / 4:4:4、双向文件/文件夹互传、自定义快捷键与老板键、被控端静音音频直通、Android 虚拟键鼠、iOS 内置 EasyTier 组网、自动解锁、画中画与 Apple Pencil、自建 rc-relay 多中转。',
       pc: 'Windows', macos: 'macOS', phone: 'Android', ios: 'iOS',
       dark: '深色', light: '浅色',
       fPhone: '手机', fFold: '折叠屏', fTablet: '平板',
@@ -593,23 +593,26 @@
       actBack: '◁ 模拟系统返回',
       actPip: '切换画中画 (PiP)',
       actPencil: '模拟 Apple Pencil 压感',
+      actEasyTier: '配置内置 EasyTier 组网',
+      actLocked: '模拟锁屏与一键解锁',
+      actReleaseNotes: '查看 v1.3.7 更新日志弹窗',
       actReset: '重置当前演示',
       tipsShow: '玩法速查',
       tipsHide: '收起',
       tipsTitlePc: 'Windows 桌面端核心特性（v1.3.4 · 另提供 Linux Beta）',
       tipsTitleMacos: 'macOS 桌面端核心特性（v1.3.4 · macOS 13+）',
       tipsTitlePhone: 'Android 导播台与手势速查（v1.3.4 · ~7.4 MB）',
-      tipsTitleIos: 'iOS / iPadOS 主控端速查（v0.6.0）',
+      tipsTitleIos: 'iOS / iPadOS 主控端速查（v1.3.7）',
       tipsFootNote: '另支持 Linux Beta（glibc 2.28+ · X11 / Wayland / headless）',
       tipsFootLink: '查看全部发行版',
     },
     en: {
-      title: 'Remote Control v1.3.4 (iOS v0.6.0) · Interactive Demo',
-      metaDesc: 'Remote Control v1.3.4 (iOS v0.6.0): Cross-platform P2P-first remote desktop, terminal & AI Agent control for Windows, macOS, Linux (Beta), Android & iOS/iPadOS. 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, virtual display auto-restore, Privacy Screen, Android Virtual KBM & Xbox 360 gamepad, iOS PiP & Apple Pencil, and self-hosted rc-relay.',
-      ogTitle: 'Remote Control v1.3.4 (iOS v0.6.0) · Cross-Platform P2P-First Remote Desktop',
-      ogDesc: 'Built with Rust & iroh, zero accounts, 144 fps / 4:4:4 across Windows, macOS, Linux (Beta), Android & iOS v0.6.0: bidirectional file/folder/text transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, macOS permission wizard, iOS PiP & Apple Pencil, and self-hosted rc-relay.',
-      twTitle: 'Remote Control v1.3.4 (iOS v0.6.0) · Interactive Demo',
-      twDesc: 'Cross-platform P2P-first remote desktop for Windows, macOS, Linux (Beta), Android & iOS/iPadOS (v0.6.0): 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, iOS PiP & Apple Pencil, and self-hosted rc-relay.',
+      title: 'Remote Control v1.3.4 (iOS v1.3.7) · Interactive Demo',
+      metaDesc: 'Remote Control v1.3.4 (iOS v1.3.7): Cross-platform P2P-first remote desktop, terminal & AI Agent control for Windows, macOS, Linux (Beta), Android & iOS/iPadOS. 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, virtual display auto-restore, Privacy Screen, Android Virtual KBM & Xbox 360 gamepad, iOS built-in EasyTier mesh, Auto-Unlock, PiP & Apple Pencil, and self-hosted rc-relay.',
+      ogTitle: 'Remote Control v1.3.4 (iOS v1.3.7) · Cross-Platform P2P-First Remote Desktop',
+      ogDesc: 'Built with Rust & iroh, zero accounts, 144 fps / 4:4:4 across Windows, macOS, Linux (Beta), Android & iOS v1.3.7: bidirectional file/folder/text transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, macOS permission wizard, iOS built-in EasyTier mesh, Auto-Unlock, PiP & Apple Pencil, and self-hosted rc-relay.',
+      twTitle: 'Remote Control v1.3.4 (iOS v1.3.7) · Interactive Demo',
+      twDesc: 'Cross-platform P2P-first remote desktop for Windows, macOS, Linux (Beta), Android & iOS/iPadOS (v1.3.7): 144 fps / 4:4:4, bidirectional file/folder transfer, custom hotkeys & boss key, host-muted audio passthrough, Android Virtual KBM, iOS built-in EasyTier mesh, Auto-Unlock, PiP & Apple Pencil, and self-hosted rc-relay.',
       pc: 'Windows', macos: 'macOS', phone: 'Android', ios: 'iOS',
       dark: 'Dark', light: 'Light',
       fPhone: 'Phone', fFold: 'Fold', fTablet: 'Tablet',
@@ -631,13 +634,16 @@
       actBack: '◁ System Back',
       actPip: 'Toggle Picture-in-Picture',
       actPencil: 'Simulate Apple Pencil',
+      actEasyTier: 'Built-in EasyTier Mesh',
+      actLocked: 'Simulate Lock Screen & Unlock',
+      actReleaseNotes: 'Show v1.3.7 Release Notes',
       actReset: 'Reset Demo State',
       tipsShow: 'Quick Tips',
       tipsHide: 'Close',
       tipsTitlePc: 'Windows Desktop Highlights (v1.3.4 · Linux Beta available)',
       tipsTitleMacos: 'macOS Desktop Highlights (v1.3.4 · macOS 13+)',
       tipsTitlePhone: 'Android PC Hub & Gestures (v1.3.4 · ~7.4 MB)',
-      tipsTitleIos: 'iOS / iPadOS Viewer Highlights (v0.6.0)',
+      tipsTitleIos: 'iOS / iPadOS Viewer Highlights (v1.3.7)',
       tipsFootNote: 'Also available: Linux Beta (glibc 2.28+ · X11 / Wayland / headless)',
       tipsFootLink: 'All Releases',
     },
@@ -700,20 +706,20 @@
     },
     ios: {
       zh: [
-        { k: '画中画 (PiP) 后台盯屏', d: 'iOS / iPadOS v0.6.0 支持系统画中画悬浮窗，切到微信或文档也能持续盯住远端编译进度、跑分或下载状态。' },
-        { k: 'Apple Pencil 悬停与压感', d: '支持 Apple Pencil 精准悬停预览、压感与轻点右键，批注文档、画板微调和点选小按钮更顺手。' },
-        { k: 'iPad 外接键鼠与触控板', d: '妙控键盘与蓝牙键鼠原生直通，支持滚轮、右键、快捷键映射与多屏切换，iPad 秒变便携远程工作站。' },
-        { k: '双向文件/文件夹/文本互传', d: '集成系统「文件」App，支持与 Windows / macOS / Linux 主机双向互传文件、文件夹与剪贴板文本。' },
-        { k: 'Windows / macOS / Linux 导播台', d: '同一界面管理 Windows、macOS 与 Linux 设备，支持被控端静音音频直通、缩放自适应与悬浮手势胶囊。' },
-        { k: 'P2P 直连与离线扫码', d: 'Rust `rc-mobile` 公共引擎驱动，局域网自动发现 + 离线扫码连入，支持自建 rc-relay 多中转故障切换。' },
+        { k: '内置 EasyTier 组网（免插件）', d: 'iOS / iPadOS v1.3.7 直接内置 EasyTier 组网核心，预置 4 个公共节点并支持自定义节点与 rcet1: 扫码导入。' },
+        { k: '自动解锁与断连锁屏保护', d: '钥匙串安全保存每台电脑的 PIN/密码，锁屏自动或一键解锁；开启隐私屏期间自动强制断连锁屏。' },
+        { k: '触控与反馈矩阵 + 显示缩放', d: '4×2 波纹与震动强度独立可调、悬浮滚轮/缩放平移轮盘/点击输入框自动弹键盘，以及 100%–200% DPI 缩放记忆。' },
+        { k: '画中画 (PiP) 与 Apple Pencil', d: '支持可拖拽画中画盯屏、灵动岛实时活动与 Apple Pencil 悬停/压感批注，iPad 外接键鼠原生直通。' },
+        { k: '更新日志弹窗与网络诊断', d: '升级后自动提示一次精简更新日志，设置 → 关于随时回看；网络体检含 EasyTier 状态与一键复制 AI 诊断上下文。' },
+        { k: 'P2P 直连、HEVC 回退与文件互传', d: 'Rust `rc-mobile` 驱动，支持连接前 HEVC 硬解探测自动回退 H.264、双向文件/照片/文本互传与自建 rc-relay 多中转。' },
       ],
       en: [
-        { k: 'Picture-in-Picture (PiP) Mode', d: 'iOS / iPadOS v0.6.0 keeps your remote desktop floating in system PiP while you switch apps to monitor builds or downloads.' },
-        { k: 'Apple Pencil Hover & Pressure', d: 'Precision hover preview, pressure sensitivity, and squeeze/tap right-click for crisp pointing and annotations.' },
-        { k: 'iPad Keyboard & Mouse Support', d: 'Full Magic Keyboard and Bluetooth mouse/trackpad passthrough with scroll, right-click, and shortcut mapping.' },
-        { k: 'Bidirectional File & Folder Transfer', d: 'Integrates with iOS Files to send and receive files, folders, and clipboard text with Windows, macOS & Linux hosts.' },
-        { k: 'Windows / macOS / Linux Host Control', d: 'Control Windows, macOS, and Linux hosts with host-muted audio passthrough, adaptive scaling, and gesture capsule.' },
-        { k: 'P2P Direct & Offline QR Scan', d: 'Powered by the shared Rust mobile engine with LAN discovery, offline QR pairing, and rc-relay multi-relay failover.' },
+        { k: 'Built-in EasyTier Mesh (No Plugin)', d: 'iOS / iPadOS v1.3.7 bundles EasyTier natively with 4 public node presets, custom TCP/UDP nodes, and rcet1: QR import.' },
+        { k: 'Auto-Unlock & Lock on Disconnect', d: 'Keychain-backed per-host PIN/password vault for auto or one-tap lock-screen unlock; Privacy Screen enforces lock-on-disconnect.' },
+        { k: 'Touch & Feedback Matrix + DPI Scale', d: '4×2 Ripple/Haptic matrix, Floating ScrollWheel, Zoom PanWheel, Auto-IME on input focus, and remembered 100%–200% display scaling.' },
+        { k: 'Picture-in-Picture & Apple Pencil', d: 'Draggable system PiP, Dynamic Island Live Activity, Apple Pencil hover/pressure annotations, and iPad Magic Keyboard/mouse lock.' },
+        { k: 'Release Notes Popup & Network Doctor', d: 'Quiet post-update release notes popup (also in Settings → About) plus read-only diagnostics with EasyTier status & AI context copy.' },
+        { k: 'P2P Direct, HEVC Fallback & Transfers', d: 'Powered by Rust rc-mobile with pre-connect HEVC probe / H.264 fallback, bidirectional file/photo/text transfers, and self-hosted rc-relay.' },
       ],
     },
   };
@@ -1059,6 +1065,10 @@
       { a: 'pencil', label: t('actPencil') },
       { a: 'mac-host', label: t('actMacHost'), checked: st.iosMacHost },
       { a: 'file-transfer', label: t('actFileTransfer') },
+      { sep: true },
+      { a: 'easytier', label: t('actEasyTier') },
+      { a: 'locked', label: t('actLocked') },
+      { a: 'release-notes', label: t('actReleaseNotes') },
       { sep: true },
       { a: 'ask', label: t('actAskIn') },
       { a: 'drop', label: t('actDrop') },

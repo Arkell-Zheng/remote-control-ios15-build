@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import UIKit
+import VideoToolbox
 
 /// Hardware decode and display of the host's H.264 / HEVC stream. AVSampleBufferDisplayLayer
 /// runs VideoToolbox internally; every frame is marked "display immediately" so nothing is
@@ -18,6 +19,13 @@ final class VideoPipeline {
     var onRendererReplaced: (AVSampleBufferDisplayLayer) -> Void = { _ in }
     /// Main queue: the stream keeps failing to decode (message for the user).
     var onDecodeError: (String) -> Void = { _ in }
+    /// Main queue: HEVC decoding failed on this session; ask the host to fall back to H.264.
+    var onHevcFallbackNeeded: (UInt64) -> Void = { _ in }
+
+    /// Checks whether this device supports hardware HEVC decoding via VideoToolbox.
+    static func supportsHevcDecoding() -> Bool {
+        VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    }
 
     /// The UIKit view currently owning `displayLayer` (main queue only). Only this view may
     /// attach or position the layer, preventing fading-out views from stealing it during transitions.
@@ -59,6 +67,9 @@ final class VideoPipeline {
     private var mainLastSize = CGSize.zero
     private var mainDecodeFailures = 0
     private var decodeErrorShown = false
+    private var mainSessionToken: UInt64 = 0
+    private var mainLastHevc = false
+    private var hevcFallbackReported = false
 
     init() {
         observeDisplayLayer()
@@ -224,6 +235,9 @@ final class VideoPipeline {
             self.mainLastSize = .zero
             self.mainDecodeFailures = 0
             self.decodeErrorShown = false
+            self.mainSessionToken = sessionToken
+            self.mainLastHevc = false
+            self.hevcFallbackReported = false
             if replaceRenderer {
                 // isReadyForDisplay may still describe the old image during an asynchronous flush.
                 self.invalidateFirstFrameCheck()
@@ -368,7 +382,7 @@ final class VideoPipeline {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             defer { self.finishSample() }
-            self.enqueueOnMain(sample: sample, key: key, size: size, generation: gen, epoch: epoch)
+            self.enqueueOnMain(sample: sample, hevc: hevc, key: key, size: size, generation: gen, epoch: epoch)
         }
     }
 
@@ -392,14 +406,18 @@ final class VideoPipeline {
         let gen = decodeGeneration
         DispatchQueue.main.async { [weak self] in
             guard let self, self.mainGeneration == gen else { return }
+            if hevc {
+                self.reportHevcFallbackIfNeeded()
+            }
             self.reportDecodeError(message)
         }
     }
 
     /// Enqueues onto `displayLayer` strictly on the main queue so layer rendering never races
     /// with UIKit / CoreAnimation layer tree moves between hub and fullscreen.
-    private func enqueueOnMain(sample: CMSampleBuffer, key: Bool, size: CGSize, generation: UInt64, epoch: UInt64) {
+    private func enqueueOnMain(sample: CMSampleBuffer, hevc: Bool, key: Bool, size: CGSize, generation: UInt64, epoch: UInt64) {
         guard generation == mainGeneration else { return }
+        mainLastHevc = hevc
         if rendererStatus == .failed || requiresFlushToResumeDecoding {
             recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
         }
@@ -543,9 +561,18 @@ final class VideoPipeline {
 
     private func noteMainDecodeFailure() {
         mainDecodeFailures += 1
+        if mainLastHevc && mainDecodeFailures >= VideoRecoveryGate.failuresBeforeNotice {
+            reportHevcFallbackIfNeeded()
+        }
         if mainDecodeFailures == VideoRecoveryGate.failuresBeforeNotice {
             reportDecodeError("视频解码失败，正在重试。如果画面一直出不来，请在画质里降低分辨率")
         }
+    }
+
+    private func reportHevcFallbackIfNeeded() {
+        guard !hevcFallbackReported else { return }
+        hevcFallbackReported = true
+        onHevcFallbackNeeded(mainSessionToken)
     }
 
     private func reportDecodeError(_ message: String) {

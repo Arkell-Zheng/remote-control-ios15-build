@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-let gestureLongPressMs: Int64 = 350
+let gestureLongPressMs: Int64 = 260
 let trackpadDoubleTapWindowMs: Int64 = 190
 let trackpadDoubleTapLiftMaxMs: Int64 = 260
 let directDoubleTapWindowMs: Int64 = 400
@@ -127,7 +127,7 @@ final class TrackpadGestureController {
     /// Remaining milliseconds until the single-finger long press fires, or nil if no timer applies.
     func longPressRemainingMs(nowMs: Int64) -> Int64? {
         guard mode == .pending else { return nil }
-        return max(longPressTimeoutMs &- (nowMs &- downTime), 1)
+        return max(longPressTimeoutMs &- (nowMs &- downTime), 0)
     }
 
     func flushPendingTap() {
@@ -194,6 +194,11 @@ final class TrackpadGestureController {
         mode = .longPressed
         callbacks.onLongPressRightBuzz()
         callbacks.onRippleAtCursor(isRight: true)
+        let cursor = callbacks.currentCursor()
+        callbacks.sendMouseMove(nx: cursor.x, ny: cursor.y)
+        callbacks.sendMouseButton(button: 1, down: true)
+        callbacks.sendMouseButton(button: 1, down: false)
+        callbacks.onReleaseModifiers()
     }
 
     /// Handles a pointer update with the positions of the fingers that are currently pressed.
@@ -228,7 +233,7 @@ final class TrackpadGestureController {
             let centroid = midpoint(pressed[0], pressed[1])
             let span = distance(pressed[0], pressed[1])
             switch mode {
-            case .pending, .trackpadMove, .tapDragArmed, .dragging, .longPressed:
+            case .pending, .trackpadMove, .tapDragArmed, .dragging:
                 twoFingerTapEligible = !suppressTap && mode == .pending && (nowMs &- downTime) <= twoFingerTapLimitMs
                 mode = .twoPending
                 multiDownMs = nowMs
@@ -279,7 +284,7 @@ final class TrackpadGestureController {
                 }
                 prevCentroid = centroid
                 prevPinchSpan = span
-            case .threePending, .done:
+            case .longPressed, .threePending, .done:
                 break
             }
             return false
@@ -350,11 +355,8 @@ final class TrackpadGestureController {
                 callbacks.onReleaseModifiers()
             }
         case .longPressed:
-            let cursor = callbacks.currentCursor()
-            callbacks.sendMouseMove(nx: cursor.x, ny: cursor.y)
-            callbacks.sendMouseButton(button: 1, down: true)
-            callbacks.sendMouseButton(button: 1, down: false)
-            callbacks.onReleaseModifiers()
+            // Right-click already fired immediately on timeout; lift is a clean no-op.
+            break
         case .twoPending:
             if twoFingerTapEligible && (upMs &- multiDownMs) <= twoFingerTapLimitMs {
                 callbacks.onRightClickHaptic()
@@ -484,7 +486,7 @@ final class DirectGestureController {
 
     func longPressRemainingMs(nowMs: Int64) -> Int64? {
         guard mode == .pending else { return nil }
-        return max(longPressTimeoutMs &- (nowMs &- downMs), 1)
+        return max(longPressTimeoutMs &- (nowMs &- downMs), 0)
     }
 
     func onFirstDown(pos: CGPoint, nowMs: Int64, suppressTap: Bool = false) {

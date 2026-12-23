@@ -33,11 +33,32 @@ final class AndroidSyncParityTests: XCTestCase {
         XCTAssertEqual(pref.custom, VirtualDisplaySpec(width: 2560, height: 1440, hz: 120))
 
         let physicalJson = """
-        {"last_display_id": "v1", "auto_privacy": false, "privacy_overlay": false}
+        {"last_display_id": "v1", "auto_privacy": false, "privacy_overlay": false,
+         "lock_on_disconnect": true, "remember_monitor_dpi": true, "monitor_dpi": {"v1": 150}}
         """
         let physicalPref = try JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(physicalJson.utf8))
         XCTAssertFalse(physicalPref.autoPrivacy)
         XCTAssertFalse(physicalPref.privacyOverlay)
+        XCTAssertTrue(physicalPref.lockOnDisconnect)
+        XCTAssertTrue(physicalPref.rememberMonitorDpi)
+        XCTAssertEqual(physicalPref.monitorDpi["v1"], 150)
+    }
+
+    func testAutoPrivacyCannotRequireAnUnavailableDriver() {
+        var pref = VirtualDisplayPreferences()
+        XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: false, driver: .failed))
+        pref.privacyOverlay = false
+        for status in [VirtualDisplayDriverStatus.notInstalled, .installing, .failed] {
+            XCTAssertFalse(pref.canEnableAutoPrivacy(hostMac: false, driver: status))
+            XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: true, driver: status))
+        }
+        XCTAssertTrue(pref.canEnableAutoPrivacy(hostMac: false, driver: .installed))
+        pref.autoPrivacy = true
+        XCTAssertTrue(pref.requiresPhysicalPrivacyOnConnect)
+        pref.privacyOverlay = true
+        XCTAssertFalse(pref.requiresPhysicalPrivacyOnConnect)
+        XCTAssertFalse(pref.canSelectPhysicalPrivacy(driver: .failed))
+        XCTAssertTrue(pref.canSelectPhysicalPrivacy(driver: .installed))
     }
 
     func testHubStageFitMatchesWhenAspectMatchesAndInsetsWhenMismatched() {

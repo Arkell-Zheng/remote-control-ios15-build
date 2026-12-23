@@ -6,6 +6,7 @@ final class DraftFieldHandle {
     /// Handles Backspace at the active caret or selection, even if the caret is at the start.
     /// False lets the key bar fall back to its unfocused draft.
     var deleteBackward: (() -> Bool)?
+    weak var owner: UITextField?
 }
 
 /// Single-line UIKit text field for the remote key bar. Unlike SwiftUI `TextField`, overriding
@@ -13,6 +14,9 @@ final class DraftFieldHandle {
 /// keeping Chinese IME marked text composition intact.
 struct DraftTextField: UIViewRepresentable {
     let placeholder: String
+    let direct: DirectIme?
+    let currentDirect: () -> DirectIme?
+    let onDirectCommit: (DirectIme.Action) -> Void
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var isComposing: Bool
@@ -45,9 +49,12 @@ struct DraftTextField: UIViewRepresentable {
             coord?.editingChanged(field)
         }
         field.onForwardKey = { [weak coord = context.coordinator] scan in
-            coord?.parent.onForwardKey(scan)
+            guard let coord, coord.current else { return }
+            coord.parent.onForwardKey(scan)
         }
+        handle?.owner = field
         handle?.deleteBackward = Self.deleteAction(field: field)
+        field.direct = direct != nil
         field.placeholder = placeholder
         field.attributedPlaceholder = NSAttributedString(
             string: placeholder,
@@ -63,7 +70,7 @@ struct DraftTextField: UIViewRepresentable {
         field.smartQuotesType = .no
         field.smartDashesType = .no
         field.smartInsertDeleteType = .no
-        field.returnKeyType = .send
+        field.returnKeyType = direct == nil ? .send : .default
         field.enablesReturnKeyAutomatically = false
         field.borderStyle = .none
         field.backgroundColor = .clear
@@ -81,7 +88,7 @@ struct DraftTextField: UIViewRepresentable {
         coordinator.syncText(to: field)
         if isFocused != field.isFirstResponder {
             DispatchQueue.main.async { [weak field, weak coordinator] in
-                guard let field, let coordinator, field.window != nil, field.delegate === coordinator else { return }
+                guard let field, let coordinator, coordinator.current, field.window != nil, field.delegate === coordinator else { return }
                 let wantsFocus = coordinator.parent.isFocused
                 guard wantsFocus != field.isFirstResponder else { return }
                 if wantsFocus {
@@ -99,7 +106,10 @@ struct DraftTextField: UIViewRepresentable {
         field.onEmptyBackspace = {}
         field.onForwardKey = { _ in }
         field.onLocalDeletion = { _ in }
-        coordinator.parent.handle?.deleteBackward = nil
+        if let handle = coordinator.parent.handle, handle.owner === field {
+            handle.owner = nil
+            handle.deleteBackward = nil
+        }
         field.resignFirstResponder()
     }
 
@@ -116,6 +126,8 @@ struct DraftTextField: UIViewRepresentable {
     }
 
     final class BackspaceTextField: UITextField {
+        var direct = false
+        private(set) var retiring = false
         var onEmptyBackspace: () -> Void = {}
         var onForwardKey: (Int) -> Void = { _ in }
         var onLocalDeletion: (UITextField) -> Void = { _ in }
@@ -127,6 +139,14 @@ struct DraftTextField: UIViewRepresentable {
         // No three-finger undo / copy / paste gestures while typing: three fingers on the
         // remote screen toggle the key bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+        override func resignFirstResponder() -> Bool {
+            if direct { retiring = true }
+            let resigned = super.resignFirstResponder()
+            if direct && resigned { text = "" }
+            retiring = false
+            return resigned
+        }
 
         override func deleteBackward() {
             if markedTextRange != nil {
@@ -153,6 +173,15 @@ struct DraftTextField: UIViewRepresentable {
 
         private func forwardScan(_ press: UIPress) -> Int? {
             guard markedTextRange == nil, let key = press.key else { return nil }
+            if direct {
+                switch key.keyCode {
+                case .keyboardLeftArrow: return Scan.left
+                case .keyboardRightArrow: return Scan.right
+                case .keyboardUpArrow: return Scan.up
+                case .keyboardDownArrow: return Scan.down
+                default: break
+                }
+            }
             switch key.keyCode {
             case .keyboardEscape: return Scan.esc
             case .keyboardTab: return Scan.tab
@@ -216,18 +245,24 @@ struct DraftTextField: UIViewRepresentable {
             self.parent = parent
         }
 
+        var current: Bool { parent.direct == nil || parent.direct == parent.currentDirect() }
+
         func syncText(to field: UITextField) {
+            guard parent.direct == nil else { return }
             guard !parent.isComposing, field.markedTextRange == nil, field.text != parent.text else { return }
             field.text = parent.text
         }
 
         func handleEmptyBackspace() {
-            guard !parent.isComposing, parent.text.isEmpty else { return }
+            guard current, !parent.isComposing, parent.text.isEmpty else { return }
             parent.onEmptyBackspace()
         }
 
         @objc func editingChanged(_ field: UITextField) {
-            guard !rewriting else { return }
+            guard !rewriting, current else { return }
+            if parent.direct != nil {
+                guard field.isFirstResponder, (field as? BackspaceTextField)?.retiring != true else { return }
+            }
             let next = field.text ?? ""
             // UIKit owns provisional text. The binding always contains the committed draft.
             if let marked = field.markedTextRange {
@@ -256,7 +291,15 @@ struct DraftTextField: UIViewRepresentable {
                 parent.onModifierText(typed)
                 return
             }
-            if parent.text != next { parent.text = next }
+            if let direct = parent.direct {
+                let action = direct.action(text: next, marked: field.markedTextRange != nil, current: parent.currentDirect())
+                guard action != .wait else { return }
+                // Consume once, before a selection callback or a pending remote click can re-enter.
+                rewriting = true
+                field.text = ""
+                rewriting = false
+                parent.onDirectCommit(action)
+            } else if parent.text != next { parent.text = next }
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
@@ -271,7 +314,13 @@ struct DraftTextField: UIViewRepresentable {
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
-            if parent.isComposing {
+            guard current else { return }
+            if parent.direct != nil {
+                rewriting = true
+                textField.text = ""
+                rewriting = false
+                parent.isComposing = false
+            } else if parent.isComposing {
                 textField.unmarkText()
                 editingChanged(textField)
             }
@@ -279,13 +328,13 @@ struct DraftTextField: UIViewRepresentable {
             // Nothing is first responder now: hand the hardware keyboard back to the screen,
             // after UIKit has finished resigning.
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.parent.isFocused else { return }
+                guard let self, self.current, !self.parent.isFocused else { return }
                 self.parent.onFocusReleased()
             }
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            guard textField.markedTextRange == nil else { return false }
+            guard current, textField.markedTextRange == nil else { return false }
             if parent.isComposing { editingChanged(textField) }
             parent.onSubmit()
             syncText(to: textField)

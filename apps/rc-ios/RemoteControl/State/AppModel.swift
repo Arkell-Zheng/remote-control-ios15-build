@@ -7,7 +7,7 @@ import UIKit
 /// Android (AppLayer in Models.kt).
 enum AppLayer { case devices, hub, fullscreen }
 
-enum TouchMode { case trackpad, direct }
+enum TouchMode { case trackpad, direct, native }
 
 enum SessionPhase { case idle, connecting, waitingConsent, connected, paused, disconnected, error }
 
@@ -17,11 +17,13 @@ struct LiveStats: Equatable {
     var rttMs = 0
     var pathKind = ""
 
-    var pathLabel: String {
+    var pathLabel: String { pathLabel(isEnglish: false) }
+
+    func pathLabel(isEnglish: Bool) -> String {
         switch pathKind {
-        case "direct": return "直连"
-        case "relay": return "中转"
-        case "public": return "等待直连"
+        case "direct": return isEnglish ? "Direct" : "直连"
+        case "relay": return isEnglish ? "Relay" : "中转"
+        case "public": return isEnglish ? "Waiting for direct" : "等待直连"
         case "": return ""
         default: return pathKind
         }
@@ -31,10 +33,11 @@ struct LiveStats: Equatable {
 final class SessionTelemetry: ObservableObject {
     @Published var stats = LiveStats()
     @Published var vpnActive = false
+    @Published var vpnDefaultRoute: Bool?
 
     /// Active VPN while the session is stuck waiting for direct or on high-latency relay.
     var isVpnDegraded: Bool {
-        vpnActive && (stats.pathKind == "public" || (stats.pathKind == "relay" && stats.rttMs >= 150))
+        VpnRouteClassifier.shouldWarnInSession(vpnActive: vpnActive, defaultRoute: vpnDefaultRoute, path: stats.pathKind, rttMs: stats.rttMs)
     }
 }
 
@@ -78,6 +81,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var privacyAllowed = false
     @Published private(set) var privacyPhysical = false
     @Published private(set) var pendingPrivacy: Bool?
+    @Published private(set) var canRetryPrivacyWithOverlay = false
+    private var privacyReported = false
+    @Published private(set) var remoteLocked = false
+    @Published private(set) var remoteCanUnlock = false
+    @Published private(set) var remoteRelativeMouse = false
+    @Published private(set) var unlockCredentials: [String: UnlockCredentialMeta] = [:]
     /// The host is a Mac (`Streaming::host_mac`, sent with every stream info): the session shows
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
     /// computer, so a reconnect does not flash the Windows controls first.
@@ -95,7 +104,16 @@ final class AppModel: ObservableObject {
             updateFirstFrameTimeout()
         }
     }
-    @Published var touchMode: TouchMode = .trackpad
+    @Published private(set) var touchMode: TouchMode = .trackpad
+    @Published private(set) var touchCapable = false
+    @Published private(set) var gamepadDriver = GamepadDriver.unknown
+    @Published private(set) var gamepadDriverError = ""
+    @Published var gamepadEnabled = true
+    @Published var gamepadRumbleEnabled = true
+    @Published private(set) var directIme = false
+    @Published private(set) var imeEpoch: UInt64 = 0
+    private var driverInstallTimeout: DispatchWorkItem?
+    var onGamepadRumble: (UInt64, Int, UInt8, UInt8) -> Void = { _, _, _, _ in }
     @Published var cursor: CursorGlyph?
     @Published var cursorVisible = true
     @Published var cursorMetaKind = 0
@@ -103,6 +121,9 @@ final class AppModel: ObservableObject {
     @Published var initError: String?
     @Published var customName = ""
     @Published var relayOnly = false
+    /// Built-in EasyTier mesh room configuration (no external plugin install required on iOS).
+    @Published private(set) var easyTierEnabled = false
+    @Published private(set) var easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
@@ -117,6 +138,9 @@ final class AppModel: ObservableObject {
     @Published var feedbackPrefs = FeedbackPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
+    /// One-shot post-update changelog card shown on the devices screen after an upgrade.
+    @Published var postUpdateReleaseNotes: ReleaseNotesPayload?
+    private var checkedLaunchReleaseNotes = false
     /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
     @Published var localNetworkDenied = false
     @Published private(set) var hasLanTargets = false
@@ -126,6 +150,7 @@ final class AppModel: ObservableObject {
 
     let modelName: String
     let bridge = RcBridge.shared
+    let gamepads: GamepadController
     private let audioPlayer = AudioPlayer()
     private var playingAudio = false
     private let pictureInPicture = PictureInPictureCoordinator()
@@ -137,6 +162,10 @@ final class AppModel: ObservableObject {
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
     private var clipboardSync = ClipboardSyncEngine()
+    private let unlockVault = UnlockVault()
+    private var unlockPolicy = AutoUnlockPolicy()
+    private var autoImePolicy = AutoImePolicy()
+    private var lockOnDisconnectSynced = false
     @Published private var monitorSwitch = MonitorSwitchGate() {
         didSet { updateFirstFrameTimeout() }
     }
@@ -158,7 +187,7 @@ final class AppModel: ObservableObject {
     private var controllerSpec = VirtualDisplaySpec()
     private var hasVdisplayPreferences = false
     private var autoDisplayPromptHandled = false
-    private var sessionSheetPresented = false
+    @Published private(set) var sessionSheetPresented = false
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
     /// only sends an id for a shape it sent before, so the client must keep at least as many.
@@ -177,6 +206,18 @@ final class AppModel: ObservableObject {
     /// Bumped by every paste and every new Add sheet: a late result from an older one is dropped.
     private var pasteSeq = 0
     private let defaults = UserDefaults.standard
+    @Published private(set) var shortcutCatalog = ShortcutCatalog.load()
+    private var hasDeviceSnapshot = false
+    private var shortcutForeground = false
+    private var queuedShortcut: ShortcutLaunchRequest?
+    private var activeShortcut: ShortcutLaunchRequest?
+    private var shortcutTimeout: DispatchWorkItem?
+    private var shortcutSnapshotTimeout: DispatchWorkItem?
+    private var shortcutHasWindows = false
+    private var shortcutLiveDisplayID: String?
+    private var shortcutSelectedDisplay = false
+    private var shortcutRaisedWindow = false
+    private var forgettingHosts: Set<String> = []
     private let networkMonitor: NetworkMonitor
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundSince: Date? { pictureInPictureBackgroundPolicy.enteredAt }
@@ -196,9 +237,23 @@ final class AppModel: ObservableObject {
     @MainActor
     init() {
         networkMonitor = NetworkMonitor()
-        modelName = UIDevice.current.model // "iPad" / "iPhone"
+        gamepads = GamepadController()
+        modelName = DeviceModelName.resolveDefaultName(
+            systemDeviceName: UIDevice.current.name,
+            hardwareIdentifier: NetEnvCollector.hardwareModel(),
+            simulatorModelIdentifier: ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
+            fallbackModel: UIDevice.current.model,
+            maxLength: Self.maxNameLength
+        )
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
+        if let savedCode = defaults.string(forKey: Self.easyTierCodeKey),
+           let decoded = EasyTierRoomCodec.decode(savedCode) {
+            easyTierRoom = decoded
+            easyTierEnabled = defaults.bool(forKey: Self.easyTierEnabledKey)
+        } else {
+            easyTierEnabled = false
+        }
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
         clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
@@ -222,6 +277,7 @@ final class AppModel: ObservableObject {
            let decoded = try? JSONDecoder().decode(FeedbackPrefs.self, from: data) {
             feedbackPrefs = decoded
         }
+        unlockCredentials = unlockVault.listMeta()
         bridge.model = self
         audioPlayer.onMediaServicesReset = { [weak self] in
             guard let self else { return }
@@ -260,6 +316,8 @@ final class AppModel: ObservableObject {
                 self.resetMonitorSwitch()
             }
             self.hasFirstFrame = true
+            self.rememberWorkspace()
+            self.advanceShortcut()
         }
         bridge.video.onSizeChange = { [weak self] size in
             guard let self, !self.monitorSwitch.isPending || self.monitorSwitch.awaitsFreshPicture else { return }
@@ -269,14 +327,187 @@ final class AppModel: ObservableObject {
             self?.pictureInPicture.rendererWasReplaced(layer)
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
+        bridge.video.onHevcFallbackNeeded = { [weak self] token in
+            guard let self, self.matchesSessionToken(token) else { return }
+            self.io.async { _ = self.bridge.fallbackToH264(sessionToken: token) }
+        }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
+        networkMonitor.onVpnRoute = { [weak self] active, route in
+            guard let telemetry = self?.telemetry else { return }
+            if telemetry.vpnActive != active { telemetry.vpnActive = active }
+            if telemetry.vpnDefaultRoute != route { telemetry.vpnDefaultRoute = route }
+        }
         clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
 
     var deviceName: String { customName.isEmpty ? modelName : customName }
 
     var isEnglish: Bool { appLanguage.resolvedIsEnglish() }
+
+    // MARK: - System entry points (main queue, like the engine callbacks)
+
+    func setShortcutForeground(_ active: Bool) {
+        shortcutForeground = active
+        if active {
+            RemoteControlSpotlight.retryIfNeeded()
+            advanceShortcut()
+        } else if activeShortcut != nil {
+            cancelShortcut()
+        }
+    }
+
+    func enqueueShortcutLaunch(_ request: ShortcutLaunchRequest) {
+        cancelShortcut()
+        queuedShortcut = request
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cancelShortcut(self.tr("未等到电脑的最新状态，请在 App 中手动选择。", "Timed out waiting for the computer. Select it in the app."))
+        }
+        shortcutTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
+        advanceShortcut()
+    }
+
+    private func cancelShortcut(_ message: String? = nil) {
+        queuedShortcut = nil
+        activeShortcut = nil
+        shortcutSelectedDisplay = false
+        shortcutRaisedWindow = false
+        shortcutTimeout?.cancel()
+        shortcutTimeout = nil
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
+        if let message { showToast(message) }
+    }
+
+    private func reconcileShortcutCatalog() {
+        let remembered = Set(devices.filter(\.remembered).map(\.id))
+        forgettingHosts.formIntersection(remembered)
+        var next = shortcutCatalog
+        next.reconcile(devices.filter { !forgettingHosts.contains($0.id) })
+        let changed = next != shortcutCatalog
+        if changed { shortcutCatalog = next; next.save() }
+        if changed || !hasDeviceSnapshot {
+            RemoteControlSpotlight.update(next.computers)
+            RemoteControlShortcuts.updateAppShortcutParameters()
+        }
+        hasDeviceSnapshot = true
+        advanceShortcut()
+    }
+
+    func setShortcutDefault(_ id: String?) {
+        guard let i = shortcutCatalog.computers.firstIndex(where: { $0.host == activeDevice?.id }),
+              id == nil || ShortcutWorkspace.monitor(id ?? "", in: monitors) != nil else { return }
+        shortcutCatalog.computers[i].defaultDisplay = id
+        shortcutCatalog.save()
+    }
+
+    private var shortcutHasPicture: Bool {
+        shortcutForeground && UIApplication.shared.applicationState == .active && backgroundSince == nil && phase == .connected && hasFirstFrame
+            && hasReportedMonitors && !hasBlockingHint && !monitorSwitch.isPending && !previewNeedsFreshCapture
+    }
+
+    private func rememberWorkspace() {
+        guard activeShortcut == nil, queuedShortcut == nil, shortcutHasPicture,
+              let i = shortcutCatalog.computers.firstIndex(where: { $0.host == activeDevice?.id }),
+              let liveID = shortcutLiveDisplayID, let m = ShortcutWorkspace.monitor(liveID, in: monitors),
+              m.index == currentMonitor else { return }
+        let link = shortcutCatalog.computers[i].link
+        let fingerprint: String?
+        if let w = activeWindow {
+            guard shortcutHasWindows, w.monitor == m.index, let fresh = streamWindowList.first(where: { $0 == w }),
+                  let key = ShortcutWorkspace.fingerprint(fresh, link: link) else { return }
+            fingerprint = key
+        } else { fingerprint = nil }
+        let workspace = ShortcutWorkspace(display: m.displayID, fullscreen: layer == .fullscreen, windowFingerprint: fingerprint)
+        guard shortcutCatalog.recent != link || shortcutCatalog.computers[i].workspace != workspace else { return }
+        shortcutCatalog.remember(workspace, for: link)
+        shortcutCatalog.save()
+    }
+
+    private func requestShortcutWindowSnapshot() {
+        guard shortcutSnapshotTimeout == nil else { return }
+        let token = sessionGeneration
+        io.async { self.bridge.setWatchWindows(WindowWatchMode.full.rawValue) }
+        // Older hosts may not resend an unchanged list. Never focus a cached handle.
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.matchesSessionToken(token), self.activeShortcut != nil, !self.shortcutHasWindows else { return }
+            self.cancelShortcut(self.tr("未收到最新窗口列表，已保留预览。请手动选择窗口。",
+                                        "No fresh window list. Select a window in the preview."))
+        }
+        shortcutSnapshotTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
+    }
+
+    private func advanceShortcut() {
+        guard let request = activeShortcut ?? queuedShortcut, shortcutForeground, UIApplication.shared.applicationState == .active,
+              backgroundSince == nil else { return }
+        if initState == .failed { cancelShortcut(tr("连接服务未就绪，请重新打开 App。", "Connection service unavailable. Reopen the app.")); return }
+        guard initState == .ready, hasDeviceSnapshot else { return }
+        guard let record = shortcutCatalog.computers.first(where: { $0.link == request.link }),
+              let device = devices.first(where: { $0.id == record.host && $0.remembered }) else {
+            cancelShortcut(tr("这台电脑已不在记住列表中，请重新选择。", "This computer is no longer remembered. Select another one.")); return
+        }
+        if let queued = queuedShortcut {
+            guard !inSession || activeDevice?.id == device.id else {
+                cancelShortcut(tr("另一台电脑的会话仍在打开。请先手动断开，再使用快捷指令。", "Disconnect the other computer before running this shortcut.")); return
+            }
+            guard !inSession || (layer == .hub && !monitorSwitch.isPending && !sessionSheetPresented && !createVirtualDisplayOpen) else {
+                cancelShortcut(tr("当前会话保持不变。请先返回电脑预览，再打开快捷指令。", "Return to the computer preview before running a shortcut.")); return
+            }
+            activeShortcut = queued
+            queuedShortcut = nil
+            if !sessionIsAlive {
+                guard DeviceStatus(device: device).tapAction == .connect else { cancelShortcut(tr("电脑当前不可连接，请在列表中检查状态。", "Computer unavailable. Check its status in the list.")); return }
+                connect(device, initialDisplay: nil)
+                return
+            }
+        }
+        guard activeDevice?.id == device.id, layer == .hub else { cancelShortcut(); return }
+        guard !hasBlockingHint, !previewNeedsFreshCapture, !sessionSheetPresented, !createVirtualDisplayOpen else { cancelShortcut(tr("当前画面不可恢复，请手动选择。", "Cannot restore this view. Select it manually.")); return }
+        guard shortcutHasPicture else { return }
+        let saved = request.restore ? record.workspace : nil
+        if request.restore && saved == nil { cancelShortcut(tr("还没有可恢复的工作区，已打开电脑预览。", "No saved workspace. Showing the computer preview.")); return }
+        guard let liveID = shortcutLiveDisplayID else {
+            cancelShortcut(tr("未能确认当前显示器，已保留电脑预览。", "Could not confirm the current display. Staying in preview."))
+            return
+        }
+        let id = saved?.display ?? record.defaultDisplay ?? monitors.first(where: { $0.primary })?.displayID ?? ""
+        guard let target = ShortcutWorkspace.monitor(id, in: monitors) else { cancelShortcut(tr("原显示器不可用，已保留当前预览。", "Display unavailable. Staying in preview.")); return }
+        if target.displayID != liveID {
+            if !privacyReported && pendingPrivacy == nil && !privacyScreen { return }
+            guard !shortcutSelectedDisplay else { cancelShortcut(tr("显示器已改变，请手动选择。", "Display changed. Select it manually.")); return }
+            shortcutSelectedDisplay = true
+            reconnectForDisplay(target)
+            return
+        }
+        if let saved, saved.windowFingerprint != nil {
+            guard shortcutHasWindows else {
+                requestShortcutWindowSnapshot()
+                return
+            }
+            guard let w = saved.match(in: streamWindowList, link: record.link, monitor: currentMonitor) else {
+                cancelShortcut(tr("未找到唯一匹配的窗口，已保留电脑预览。", "No unique window match. Staying in preview.")); return
+            }
+            if activeWindow?.hwnd != w.hwnd {
+                guard !shortcutRaisedWindow else { cancelShortcut(tr("窗口已改变，请手动选择。", "Window changed. Select it manually.")); return }
+                shortcutRaisedWindow = true
+                focusWindow(w, fromShortcut: true)
+                return
+            }
+            cancelShortcut()
+            if saved.fullscreen { focusWindow(w) } else { rememberWorkspace() }
+        } else {
+            cancelShortcut()
+            if saved?.fullscreen != false {
+                enterFullscreen()
+            } else if activeWindow != nil {
+                selectMonitor(target.index)
+            } else {
+                rememberWorkspace()
+            }
+        }
+    }
 
     func tr(_ zh: String, _ en: String) -> String {
         appLanguage.choose(zh, en)
@@ -328,10 +559,8 @@ final class AppModel: ObservableObject {
     }
     var canTogglePrivacy: Bool {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return false }
-        // A Mac covers its own displays: no virtual display or driver involved.
-        if hostMac { return privacyScreen || privacyAllowed }
-        if vdisplayPreferences.privacyOverlay { return privacyScreen || privacyAllowed }
-        return privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed
+        // A driver can enable physical screen-off but never grants control permission.
+        return privacyScreen || privacyAllowed
     }
     /// The computer in short English text: Mac for a Mac host, else PC.
     var hostShortName: String { hostMac ? "Mac" : "PC" }
@@ -344,6 +573,14 @@ final class AppModel: ObservableObject {
 
     @MainActor
     func start() {
+        if !checkedLaunchReleaseNotes {
+            checkedLaunchReleaseNotes = true
+            postUpdateReleaseNotes = ReleaseNotesStore.pendingOnLaunch(
+                defaults: defaults,
+                currentVersion: Self.appVersion,
+                isEnglish: isEnglish
+            )
+        }
         switch initState {
         case .ready:
             refreshLan()
@@ -358,21 +595,28 @@ final class AppModel: ObservableObject {
         let name = deviceName
         let lang = isEnglish ? "en" : "zh"
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
+        let hevcSupported = VideoPipeline.supportsHevcDecoding()
         let audioOptIn = audioEnabled
+        let etCode = activeEasyTierCode
         let lan = refreshLanSnapshot()
         io.async {
             self.bridge.setLanguage(lang)
             let error = self.bridge.start(filesDir: dir, deviceName: name)
             if error == nil {
+                self.bridge.setHevcSupported(hevcSupported)
                 self.bridge.setSelfForm(selfForm)
                 self.bridge.setLocalSubnets(lan.subnets)
                 self.bridge.setLanTargets(lan.csv)
                 self.bridge.triggerScan()
                 self.bridge.setAudioEnabled(audioOptIn)
+                if !etCode.isEmpty {
+                    self.bridge.setEasyTier(etCode)
+                }
             }
             DispatchQueue.main.async {
                 self.initState = error == nil ? .ready : .failed
                 self.initError = error
+                self.advanceShortcut()
             }
         }
     }
@@ -412,7 +656,6 @@ final class AppModel: ObservableObject {
             return
         }
         let lan = refreshLanSnapshot()
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -424,7 +667,6 @@ final class AppModel: ObservableObject {
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
         let lan = refreshLanSnapshot()
-        telemetry.vpnActive = NetEnvCollector.vpnActive()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
@@ -434,6 +676,10 @@ final class AppModel: ObservableObject {
 
     /// Even an active PiP stream is view-only when the app is in the background.
     func didEnterBackground() {
+        shortcutForeground = false
+        shortcutHasWindows = false
+        cancelShortcut()
+        retireDirectIme()
         if inSession { bridge.releaseAll() }
         onReleasedAll()
         volumeCommands.flushAll()
@@ -480,6 +726,11 @@ final class AppModel: ObservableObject {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
             self.bridge.onForeground()
+        }
+        if wasBackground && layer == .hub && sessionIsAlive {
+            // Re-subscribe even for a short suspension (the host may not have polled while away).
+            shortcutHasWindows = false
+            io.async { self.bridge.setWatchWindows(WindowWatchMode.full.rawValue) }
         }
         if inSession && sessionIsAlive && wasBackground && monitorSwitch.awaitsFreshPicture {
             armMonitorSwitchTimeout(seconds: 15)
@@ -534,7 +785,13 @@ final class AppModel: ObservableObject {
     func pasteCode(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            pasteFeedback = Feedback(ok: false, message: "请先粘贴连接码或自建中转码")
+            pasteFeedback = Feedback(ok: false, message: tr("请先粘贴连接码、中转码或房间码", "Paste a connection, relay, or room code first"))
+            return
+        }
+        if text.hasPrefix(EasyTierRoomCodec.prefix) {
+            pasteSeq += 1
+            pasteBusy = false
+            pasteFeedback = applyEasyTierRoomCode(text, enable: true)
             return
         }
         pasteSeq += 1
@@ -577,7 +834,11 @@ final class AppModel: ObservableObject {
     func agreeRemember(_ d: DeviceItem) { io.async { self.bridge.agreeRemember(d.id) } }
     func refuseRemember(_ d: DeviceItem) { io.async { self.bridge.refuseRemember(d.id) } }
     func cancelRemember(_ d: DeviceItem) { io.async { self.bridge.cancelRemember(d.id) } }
-    func forget(_ d: DeviceItem) { io.async { self.bridge.forget(d.id) } }
+    func forget(_ d: DeviceItem) {
+        forgettingHosts.insert(d.id)
+        reconcileShortcutCatalog()
+        io.async { self.bridge.forget(d.id) }
+    }
     func retry(_ d: DeviceItem) { io.async { self.bridge.retry(d.id) } }
     func rename(_ d: DeviceItem, alias: String) {
         let cleaned = alias.replacingOccurrences(of: "[\\t\\r\\n]", with: " ", options: .regularExpression)
@@ -596,6 +857,72 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.removeOwnRelay(url) }
     }
 
+    // MARK: - Built-in EasyTier
+
+    private static let easyTierEnabledKey = "easytier_enabled"
+    private static let easyTierCodeKey = "easytier_room_code"
+
+    var activeEasyTierCode: String {
+        guard easyTierEnabled, let code = EasyTierRoomCodec.encode(easyTierRoom) else { return "" }
+        return code
+    }
+
+    func setEasyTierEnabled(_ enabled: Bool) {
+        guard enabled != easyTierEnabled else { return }
+        if enabled {
+            guard let code = EasyTierRoomCodec.encode(easyTierRoom) else {
+                showToast(tr("请先填写房间名称、密码和至少一个有效节点", "Enter a room name, password, and at least one valid node first"))
+                return
+            }
+            easyTierEnabled = true
+            defaults.set(true, forKey: Self.easyTierEnabledKey)
+            defaults.set(code, forKey: Self.easyTierCodeKey)
+            io.async { self.bridge.setEasyTier(code) }
+        } else {
+            easyTierEnabled = false
+            defaults.set(false, forKey: Self.easyTierEnabledKey)
+            io.async { self.bridge.setEasyTier("") }
+        }
+    }
+
+    @discardableResult
+    func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Bool {
+        let cleaned = EasyTierRoom(
+            name: room.name.trimmingCharacters(in: .whitespacesAndNewlines),
+            secret: room.secret,
+            peers: EasyTierRoomCodec.normalizedPeers(room.peers)
+        )
+        guard let code = EasyTierRoomCodec.encode(cleaned) else { return false }
+        easyTierRoom = cleaned
+        if let enable { easyTierEnabled = enable }
+        defaults.set(code, forKey: Self.easyTierCodeKey)
+        defaults.set(easyTierEnabled, forKey: Self.easyTierEnabledKey)
+        let active = easyTierEnabled ? code : ""
+        io.async { self.bridge.setEasyTier(active) }
+        return true
+    }
+
+    @discardableResult
+    func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed),
+              saveEasyTierRoom(decoded, enable: enable) else {
+            return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
+        }
+        return Feedback(
+            ok: true,
+            message: tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
+        )
+    }
+
+    func clearEasyTierRoom() {
+        easyTierEnabled = false
+        easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
+        defaults.set(false, forKey: Self.easyTierEnabledKey)
+        defaults.removeObject(forKey: Self.easyTierCodeKey)
+        io.async { self.bridge.setEasyTier("") }
+    }
+
     // MARK: - Network check
 
     @MainActor
@@ -604,11 +931,12 @@ final class AppModel: ObservableObject {
         networkCheck = .running
         let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion, lang: isEnglish ? "en" : "zh")
         let platform = NetEnvCollector.platformName
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
         checkQueue.async {
             let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             let raw = self.bridge.diagnoseNetwork(netInfoJson: json, platform: platform)
             let report = (try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8)))
-                .map(Self.adaptDoctorReport)
+                .map { DoctorReportAdapter.adaptReport($0, platform: platform, isPad: isPad) }
             DispatchQueue.main.async {
                 if let report {
                     self.networkCheck = .done(report)
@@ -622,62 +950,26 @@ final class AppModel: ObservableObject {
     /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
     /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
     static func adaptDoctorText(_ text: String) -> String {
-        let adviceZh = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
-        let adviceEn = "Add DIRECT rules for your computer and relay host in your proxy app, or temporarily turn off VPN and retest."
-        let androidAdviceZh = [
-            "最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理",
-            "最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表",
-            "在代理 App 的「分应用代理」里绕过本应用后通常可恢复",
-            "将本应用加入分应用白名单后重试",
-            "将本应用加入代理分应用白名单后通常可恢复 IPv4 直连",
-            "将本应用加入分应用白名单（绕过代理）",
-            "将本应用加入代理分应用白名单",
-            "将本应用加入分应用白名单",
-        ]
-        let androidAdviceEn = [
-            "Bypass this app in your proxy app's split-tunneling settings.",
-            "Bypass this app in your proxy app's split-tunneling list.",
-            "bypassing this app in split-tunneling usually restores IPv4.",
-            "Bypass this app in split-tunneling.",
-            "bypass this app in split-tunneling and retry.",
-            "try bypassing this app in split-tunneling.",
-        ]
-        var out = text
-        for phrase in androidAdviceZh {
-            out = out.replacingOccurrences(of: phrase, with: adviceZh)
-        }
-        for phrase in androidAdviceEn {
-            out = out.replacingOccurrences(of: phrase, with: adviceEn)
-        }
-        out = out.replacingOccurrences(of: "检测到系统 VPN 正在运行", with: "检测到可能的系统 VPN 或隧道接口")
-        out = out.replacingOccurrences(of: "System VPN is active", with: "Possible system VPN or tunnel interface is active")
-        return forThisDevice(out)
-    }
-
-    private static func adaptDoctorReport(_ report: NetworkCheckReport) -> NetworkCheckReport {
-        var r = report
-        r.summary = adaptDoctorText(r.summary)
-        r.plainText = adaptDoctorText(r.plainText)
-        r.checks = r.checks.map { item in
-            var item = item
-            item.title = adaptDoctorText(item.title)
-            item.value = adaptDoctorText(item.value)
-            item.detail = adaptDoctorText(item.detail)
-            return item
-        }
-        return r
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let platform = isPad ? "iPadOS" : "iOS"
+        return DoctorReportAdapter.adaptText(text, platform: platform, isPad: isPad)
     }
 
     func copyNetworkReport() {
         guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
-        var text = report.plainText
-        if localNetworkDenied {
-            text += tr(
-                "\n[注意] 本地网络权限: 未开启（请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control）\n",
-                "\n[Warn] Local Network Permission: Off (enable Remote Control in Settings › Privacy & Security › Local Network)\n"
-            )
-        }
-        UIPasteboard.general.string = text
+        UIPasteboard.general.string = DoctorReportAdapter.copyableReport(
+            report,
+            localNetworkDenied: localNetworkDenied,
+            isEnglish: isEnglish
+        )
+    }
+
+    @discardableResult
+    func copyNetworkAiContext() -> Bool {
+        guard case .done(let report) = networkCheck,
+              let ai = DoctorReportAdapter.aiContextOnly(report) else { return false }
+        UIPasteboard.general.string = ai
+        return true
     }
 
     static var appVersion: String {
@@ -691,29 +983,64 @@ final class AppModel: ObservableObject {
         let version = Self.appVersion
         Task { [weak self] in
             let phase = await UpdateChecker.check(currentVersion: version)
-            self?.updatePhase = phase
+            guard let self else { return }
+            if case .available(let release) = phase {
+                ReleaseNotesStore.cacheNotes(defaults: self.defaults, version: release.version, notes: release.notes)
+            }
+            self.updatePhase = phase
         }
+    }
+
+    @MainActor
+    func dismissPostUpdateReleaseNotes() {
+        ReleaseNotesStore.markSeen(defaults: defaults, currentVersion: Self.appVersion)
+        postUpdateReleaseNotes = nil
+    }
+
+    @MainActor
+    func currentReleaseNotesPayload() -> ReleaseNotesPayload {
+        ReleaseNotesStore.currentNotes(
+            defaults: defaults,
+            currentVersion: Self.appVersion,
+            isEnglish: isEnglish
+        )
+    }
+
+    @MainActor
+    func availableReleaseNotesPayload(for release: AppReleaseInfo) -> ReleaseNotesPayload {
+        ReleaseNotesStore.availableNotes(for: release, isEnglish: isEnglish)
     }
 
     // MARK: - Session
 
     func connect(_ device: DeviceItem) {
+        cancelShortcut()
         connect(device, initialDisplay: nil)
     }
 
     private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
                          retryingFirstFrame: Bool = false) {
         if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
+        canRetryPrivacyWithOverlay = false
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
         let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
         sessionGeneration += 1
         let generation = sessionGeneration
-        if device.id != activeDevice?.id { sessionDrafts.removeAll() }
+        if device.id != activeDevice?.id {
+            sessionDrafts.removeAll()
+            setDirectIme(false)
+            gamepadEnabled = true
+            gamepadRumbleEnabled = true
+        }
         resetMonitorSwitch()
         if let initialDisplay { monitorSwitch.requestFreshConnection(initialDisplay) }
         hasReportedMonitors = false
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
+        shortcutHasWindows = false
+        shortcutLiveDisplayID = nil
         localAudioVolume = LocalAudioVolume()
         volumeCommands.cancelAll()
         // For an explicit switch, discard video until this connection confirms the target.
@@ -777,6 +1104,25 @@ final class AppModel: ObservableObject {
         if let d = activeDevice { connect(d) }
     }
 
+    /// Explicit user action only: never retry an auto-private connection in the clear.
+    func retryPrivacyWithOverlay() {
+        guard canRetryPrivacyWithOverlay, !sessionIsAlive, let device = activeDevice else { return }
+        let token = sessionGeneration
+        canRetryPrivacyWithOverlay = false
+        io.async {
+            let changed = self.bridge.retryPrivacyWithOverlay(id: device.id)
+            DispatchQueue.main.async {
+                guard self.sessionGeneration == token, self.activeDevice?.id == device.id, !self.sessionIsAlive else { return }
+                if changed {
+                    self.connect(device)
+                } else {
+                    self.canRetryPrivacyWithOverlay = true
+                    self.showToast(self.tr("未能切换隐私方式，请稍后重试。", "Could not change privacy mode. Try again shortly."))
+                }
+            }
+        }
+    }
+
     private static func controllerScreenSpec() -> VirtualDisplaySpec {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
@@ -792,7 +1138,10 @@ final class AppModel: ObservableObject {
     /// Ends the session and goes back to the devices list.
     func disconnect() {
         pictureInPicture.cancel()
+        cancelShortcut()
+        canRetryPrivacyWithOverlay = false
         sessionGeneration += 1
+        setDirectIme(false)
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
         resetMonitorSwitch()
@@ -820,12 +1169,15 @@ final class AppModel: ObservableObject {
         hasFirstFrame = false
         touchMode = preferredTouchMode
         cursor = nil
+        cursorVisible = true
         hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
     /// Hub -> fullscreen on the whole desktop.
     func enterFullscreen() {
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard layer == .hub, phase == .connected, !monitorSwitch.isPending, !hasNoDisplay else { return }
         if previewNeedsFreshCapture {
             guard let target = monitors.first(where: { $0.index == currentMonitor }), !target.displayID.isEmpty else {
@@ -849,12 +1201,15 @@ final class AppModel: ObservableObject {
     /// Fullscreen -> hub; restore the desktop and resume window list and thumbnails.
     func returnToHub() {
         pictureInPicture.cancel()
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard layer == .fullscreen else { return }
         if canCancelDisplaySwitch {
             disconnect()
             return
         }
         let restore = activeWindow != nil
+        retireDirectIme()
         bridge.releaseAll()
         onReleasedAll()
         hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
@@ -869,7 +1224,9 @@ final class AppModel: ObservableObject {
     }
 
     /// First tap raises the window for the hub preview; tapping the selected card again enters fullscreen.
-    func focusWindow(_ window: RunningWindowItem) {
+    func focusWindow(_ window: RunningWindowItem, fromShortcut: Bool = false) {
+        if !fromShortcut { cancelShortcut() }
+        defer { rememberWorkspace() }
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
@@ -890,7 +1247,7 @@ final class AppModel: ObservableObject {
         onPictureChange()
         let liveDisplay = hasFirstFrame && !hasBlockingHint && !previewNeedsFreshCapture
             ? monitors.first(where: { $0.index == currentMonitor }) : nil
-        monitorSwitch.requestFocus(target, liveDisplay: liveDisplay)
+        monitorSwitch.requestFocus(target, liveDisplay: liveDisplay, fromShortcut: fromShortcut)
         if !monitorSwitch.keepsLivePreview {
             hasFirstFrame = false
             hostCursor.update(nil)
@@ -902,6 +1259,8 @@ final class AppModel: ObservableObject {
     }
 
     func selectMonitor(_ index: Int) {
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard phase == .connected, !monitorSwitch.isPending, let target = monitors.first(where: { $0.index == index }) else { return }
         if index != currentMonitor {
             guard !target.displayID.isEmpty else {
@@ -968,15 +1327,93 @@ final class AppModel: ObservableObject {
     /// Start capture on the selected display of a fresh connection with a new callback token.
     private func reconnectForDisplay(_ target: MonitorInfo, window: RunningWindowItem? = nil) {
         guard let device = activeDevice, !target.displayID.isEmpty else { return }
+        if activeShortcut != nil && !ShortcutWorkspace.canReconnect(
+            privacyReported: privacyReported, privacyActive: privacyScreen, pendingPrivacy: pendingPrivacy
+        ) {
+            let reason = tr("为保护隐私，快捷指令未重连切屏。请确认隐私屏已关闭后再试。",
+                            "To preserve privacy, the shortcut did not reconnect. Confirm Privacy Screen is off before switching displays.")
+            cancelShortcut(reason)
+            if monitorSwitch.step == .waitingForFocus { recoverPreviewAfterFocusFailure(reason) }
+            return
+        }
         releaseAllInput()
         onPictureChange()
         connect(device, initialDisplay: target, window: window)
     }
 
-    func setTouchMode(_ mode: TouchMode) { setDefaultTouchMode(mode) }
+    func setTouchMode(_ mode: TouchMode) {
+        if mode == .native {
+            guard touchCapable, canSendSessionInput else { return }
+            touchMode = .native
+        } else {
+            setDefaultTouchMode(mode)
+        }
+    }
+
+    func onTouchCapability(_ supported: Bool) {
+        guard sessionIsAlive else { return }
+        if touchCapable != supported { touchCapable = supported }
+        if !supported && touchMode == .native { touchMode = preferredTouchMode }
+    }
+
+    var gamepadSessionToken: UInt64? {
+        guard gamepadEnabled, gamepadDriver == .installed, !hostMac, canSendSessionInput,
+              !sessionSheetPresented, !createVirtualDisplayOpen, !remoteLocked else { return nil }
+        return sessionGeneration
+    }
+
+    func installGamepadDriver(for token: UInt64) {
+        guard matchesSessionToken(token), !hostMac, gamepadDriver.canInstall,
+              phase == .connected, layer == .fullscreen, sessionSheetPresented else { return }
+        onGamepadDriverStatus(GamepadDriver.installing.rawValue, error: "")
+        bridge.installGamepadDriver(sessionToken: token)
+    }
+
+    func onGamepadDriverStatus(_ raw: Int, error: String) {
+        guard sessionIsAlive else { return }
+        driverInstallTimeout?.cancel()
+        driverInstallTimeout = nil
+        gamepadDriver = GamepadDriver(rawValue: raw) ?? .unknown
+        gamepadDriverError = Self.forThisDevice(error)
+        if gamepadDriver == .installing {
+            let token = sessionGeneration
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.matchesSessionToken(token), self.gamepadDriver == .installing else { return }
+                self.onGamepadDriverStatus(GamepadDriver.failed.rawValue,
+                    error: self.tr("未收到安装结果，请检查主机后重试。", "No install result. Check the host and retry."))
+            }
+            driverInstallTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
+        }
+    }
+
+    private func resetHostInputCapabilities() {
+        driverInstallTimeout?.cancel()
+        driverInstallTimeout = nil
+        gamepadDriver = .unknown
+        gamepadDriverError = ""
+        touchCapable = false
+        if touchMode == .native { touchMode = preferredTouchMode }
+        retireDirectIme()
+    }
+
+    func setDirectIme(_ on: Bool) {
+        guard on != directIme else { return }
+        imeEpoch &+= 1
+        directIme = on
+    }
+
+    func retireDirectIme() {
+        if directIme { imeEpoch &+= 1 }
+    }
+
+    func acceptsDirectIme(token: UInt64, epoch: UInt64) -> Bool {
+        directIme && imeEpoch == epoch && matchesSessionToken(token) && canSendSessionInput && !sessionSheetPresented
+    }
 
     /// Default for new sessions, from Settings or the fullscreen toolbar.
     func setDefaultTouchMode(_ mode: TouchMode) {
+        guard mode != .native else { return }
         preferredTouchMode = mode
         touchMode = mode
         defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
@@ -1252,7 +1689,7 @@ final class AppModel: ObservableObject {
     }
 
     func togglePrivacyScreen() {
-        guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return }
+        guard canTogglePrivacy, pendingPrivacy == nil else { return }
         if !hostMac && !privacyScreen && !vdisplayPreferences.privacyOverlay && vdriverStatus != .installed {
             if canOpenVirtualDisplay {
                 openCreateVirtualDisplay()
@@ -1260,9 +1697,9 @@ final class AppModel: ObservableObject {
             showToast(tr("物理熄屏需要先在电脑上安装虚拟显示驱动", "Physical screen-off requires the virtual display driver on the host computer"))
             return
         }
-        guard canTogglePrivacy, pendingPrivacy == nil else { return }
         let want = !privacyScreen
         pendingPrivacy = want
+        privacyReported = false
         vdisplayError = nil
         privacyTimeoutWork?.cancel()
         let generation = sessionGeneration
@@ -1277,23 +1714,98 @@ final class AppModel: ObservableObject {
     }
 
     func setAutoPrivacy(_ on: Bool) {
-        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
+        guard !on || vdisplayPreferences.canEnableAutoPrivacy(hostMac: hostMac, driver: vdriverStatus) else { return }
+        guard privacyAllowed, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
         vdisplayPreferences.autoPrivacy = on
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
     }
 
     func setPrivacyOverlay(_ overlay: Bool) {
+        guard overlay || vdisplayPreferences.canSelectPhysicalPrivacy(driver: vdriverStatus) else { return }
         guard !hostMac, privacyAllowed, !privacyScreen, pendingPrivacy == nil, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.privacyOverlay != overlay else { return }
         vdisplayPreferences.privacyOverlay = overlay
         io.async { self.bridge.setPrivacyOverlay(id: id, overlay: overlay) }
     }
 
+    func setLockOnDisconnect(_ on: Bool) {
+        guard privacyAllowed, !privacyScreen, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.lockOnDisconnect != on else { return }
+        vdisplayPreferences.lockOnDisconnect = on
+        let token = sessionGeneration
+        lockOnDisconnectSynced = true
+        io.async { self.bridge.setLockOnDisconnect(id: id, sessionToken: token, on: on) }
+    }
+
+    func setMonitorDpi(monitorId: String, dpiPercent: Int) {
+        guard phase == .connected, !monitorId.isEmpty else { return }
+        io.async { self.bridge.setMonitorDpi(monitorId: monitorId, dpiPercent: dpiPercent) }
+    }
+
+    func setRememberMonitorDpi(_ enabled: Bool) {
+        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.rememberMonitorDpi != enabled else { return }
+        vdisplayPreferences.rememberMonitorDpi = enabled
+        let token = sessionGeneration
+        io.async { self.bridge.setRememberMonitorDpi(id: id, sessionToken: token, enabled: enabled) }
+    }
+
+    // MARK: - Auto-Unlock Vault
+
+    @discardableResult
+    func saveUnlockCredential(hostId: String, secret: String, isPin: Bool, auto: Bool) -> Bool {
+        let ok = unlockVault.save(hostId: hostId, secret: secret, isPin: isPin, auto: auto)
+        if ok { unlockCredentials = unlockVault.listMeta() }
+        return ok
+    }
+
+    func setUnlockCredentialAuto(hostId: String, auto: Bool) {
+        if unlockVault.setAuto(hostId: hostId, auto: auto) {
+            unlockCredentials = unlockVault.listMeta()
+        }
+    }
+
+    func removeUnlockCredential(hostId: String) {
+        if unlockVault.remove(hostId: hostId) {
+            unlockCredentials = unlockVault.listMeta()
+        }
+    }
+
+    var hasActiveUnlockCredential: Bool {
+        guard let id = activeDevice?.id, !id.isEmpty else { return false }
+        return unlockCredentials[id] != nil
+    }
+
+    func triggerManualUnlock() {
+        guard sessionIsAlive, remoteLocked, remoteCanUnlock,
+              let hostId = activeDevice?.id, !hostId.isEmpty else { return }
+        guard let cred = unlockVault.read(hostId: hostId) else {
+            showToast(tr("请先在「设置 › 自动解锁」中为这台电脑保存 PIN 或密码", "Save a PIN or password for this computer in Settings › Auto-Unlock first."))
+            return
+        }
+        let secret = cred.secret
+        let isPin = cred.meta.isPin
+        io.async {
+            self.bridge.sendUnlock(secret: secret, isPin: isPin, auto: false)
+        }
+    }
+
+    private func syncLockOnDisconnectIfNeeded() {
+        guard sessionIsAlive, privacyAllowed, hasVdisplayPreferences, !lockOnDisconnectSynced,
+              let id = activeDevice?.id, !id.isEmpty else { return }
+        lockOnDisconnectSynced = true
+        let on = vdisplayPreferences.lockOnDisconnect
+        let token = sessionGeneration
+        if on {
+            io.async { self.bridge.sendLockOnDisconnect(id: id, sessionToken: token, on: true) }
+        }
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
+        if presented { cancelShortcut(); retireDirectIme() }
         if !presented { maybeOpenNoDisplayPrompt() }
     }
 
     private func resetVirtualDisplayControls() {
+        resetHostInputCapabilities()
         sessionSheetPresented = false
         createVirtualDisplayOpen = false
         creatingDisplayForNoDisplay = false
@@ -1305,10 +1817,17 @@ final class AppModel: ObservableObject {
         autoDisplayPromptHandled = false
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
+        privacyReported = false
         privacyScreen = false
         privacyAllowed = false
         privacyPhysical = false
         pendingPrivacy = nil
+        lockOnDisconnectSynced = false
+        unlockPolicy.reset()
+        remoteLocked = false
+        remoteCanUnlock = false
+        remoteRelativeMouse = false
+        autoImePolicy.reset()
     }
 
     private func maybeOpenNoDisplayPrompt() {
@@ -1398,6 +1917,18 @@ final class AppModel: ObservableObject {
         bridge.text(s)
     }
 
+    func sendImeTapUp() {
+        guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
+        let seq = autoImePolicy.nextSequence()
+        bridge.imeTapUp(sessionToken: sessionGeneration, seq: seq)
+    }
+
+    func sendImeProbe(nx: CGFloat, ny: CGFloat) {
+        guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
+        let seq = autoImePolicy.nextSequence()
+        bridge.imeProbe(sessionToken: sessionGeneration, seq: seq, nx: Float(nx), ny: Float(ny))
+    }
+
     func releaseAllInput() {
         bridge.releaseAll()
         onReleasedAll()
@@ -1410,14 +1941,25 @@ final class AppModel: ObservableObject {
     /// Main queue: the stream is switching to another monitor; gestures in progress end.
     var onPictureChange: () -> Void = {}
 
+    /// Main queue: host Auto-IME probe requested opening or closing the system keyboard.
+    var onAutoImeAction: (AutoImePolicy.Action) -> Void = { _ in }
+
     /// The session view that installed `onReleasedAll` / `onPictureChange`. A view fading out
     /// after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
     private var inputHooksOwner: UUID?
 
-    func installInputHooks(owner: UUID, releasedAll: @escaping () -> Void, pictureChange: @escaping () -> Void) {
+    func installInputHooks(
+        owner: UUID,
+        releasedAll: @escaping () -> Void,
+        pictureChange: @escaping () -> Void,
+        gamepadRumble: @escaping (UInt64, Int, UInt8, UInt8) -> Void,
+        autoImeAction: @escaping (AutoImePolicy.Action) -> Void = { _ in }
+    ) {
         inputHooksOwner = owner
         onReleasedAll = releasedAll
         onPictureChange = pictureChange
+        onGamepadRumble = gamepadRumble
+        onAutoImeAction = autoImeAction
     }
 
     func removeInputHooks(owner: UUID) {
@@ -1425,12 +1967,15 @@ final class AppModel: ObservableObject {
         inputHooksOwner = nil
         onReleasedAll = {}
         onPictureChange = {}
+        onGamepadRumble = { _, _, _, _ in }
+        onAutoImeAction = { _ in }
     }
 
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
     private func awaitNewPicture(redialing: Bool = false) {
         pictureInPicture.cancel()
+        retireDirectIme()
         if phase == .connected && hasFirstFrame { bridge.releaseAll() }
         onReleasedAll()
         onPictureChange()
@@ -1462,6 +2007,14 @@ final class AppModel: ObservableObject {
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.sessionGeneration == generation, self.waitingForFirstFrame else { return }
             self.firstFrameTimeout = nil
+            // A failed focus or cancelled shortcut can still leave a frame timer armed.
+            // Redialling tears down the current host's privacy screen.
+            let needsConfirmation = self.activeShortcut != nil || self.previewNeedsFreshCapture || self.vdisplayPreferences.autoPrivacy
+            if self.privacyScreen || self.pendingPrivacy != nil || (needsConfirmation && !self.privacyReported) {
+                self.cancelShortcut(self.tr("隐私屏已开启或状态未确认，未自动重连。", "Privacy is active or unknown. Automatic reconnect skipped."))
+                self.bridge.requestKeyframe()
+                return
+            }
             if let device = self.activeDevice, self.firstFrameDeadline.takeRetry() {
                 let targetDisplay: MonitorInfo? = self.layer == .fullscreen
                     ? self.monitors.first(where: { $0.index == self.currentMonitor })
@@ -1499,6 +2052,7 @@ final class AppModel: ObservableObject {
             if !d.error.isEmpty { d.error = Self.forThisDevice(d.error) }
             return d
         }
+        reconcileShortcutCatalog()
         if let cur = activeDevice, let fresh = devices.first(where: { $0.id == cur.id }) {
             activeDevice = fresh
         }
@@ -1528,11 +2082,17 @@ final class AppModel: ObservableObject {
             }
         }
         if previous == .connected && p != .connected {
+            retireDirectIme()
             if !redialing { releaseAllInput() }
             if p == .paused || redialing { volumeCommands.flushAll() }
             hostCursor.update(nil)
         }
         if redialing {
+            resetHostInputCapabilities()
+            privacyReported = false
+            shortcutLiveDisplayID = nil
+            shortcutHasWindows = false
+            cancelShortcut()
             // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
             awaitNewPicture(redialing: true)
             hintCode = 0
@@ -1558,6 +2118,10 @@ final class AppModel: ObservableObject {
             sessionMessage = Self.forThisDevice(message)
         }
         if p == .disconnected || p == .error {
+            if hasVdisplayPreferences {
+                canRetryPrivacyWithOverlay = !hostMac && vdisplayPreferences.requiresPhysicalPrivacyOnConnect
+            }
+            cancelShortcut()
             resetMonitorSwitch()
             audioPlayer.reset(sessionToken: 0)
             bridge.video.reset(sessionToken: 0)
@@ -1583,6 +2147,7 @@ final class AppModel: ObservableObject {
         }
         syncAudioPlayback()
         if p != previous { announceSessionPhase() }
+        advanceShortcut()
     }
 
     /// VoiceOver: the layers switch without navigation, so say what happened to the session.
@@ -1613,8 +2178,13 @@ final class AppModel: ObservableObject {
 
     func onMonitors(_ json: String, current: Int) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
+        defer {
+            rememberWorkspace()
+            advanceShortcut()
+        }
         let previous = monitors.first { $0.index == currentMonitor }
         let selected = list.first { $0.index == current }
+        shortcutLiveDisplayID = selected.flatMap { ShortcutWorkspace.monitor($0.displayID, in: list)?.displayID }
         let captureChanged = hasReportedMonitors && (selected?.id != previous?.id || selected?.width != previous?.width || selected?.height != previous?.height || selected?.rotation != previous?.rotation || selected?.x != previous?.x || selected?.y != previous?.y)
         let hadMonitors = !monitors.isEmpty
         hasReportedMonitors = true
@@ -1632,7 +2202,14 @@ final class AppModel: ObservableObject {
                 io.async { self.bridge.finishLivePreviewFocus(sessionToken: token) }
                 resetMonitorSwitch()
             case .reconnect:
-                if let selected { reconnectForDisplay(selected, window: activeWindow) }
+                // Shortcuts only focus a window on the verified live display. A changed
+                // capture invalidates that match, even if the shortcut has since ended.
+                if monitorSwitch.shortcutFocus {
+                    cancelShortcut()
+                    recoverPreviewAfterFocusFailure(tr("画面已改变，请重新选择窗口。", "Capture changed. Select the window again."))
+                } else if let selected {
+                    reconnectForDisplay(selected, window: activeWindow)
+                }
             case .wait:
                 if wasLive && !monitorSwitch.keepsLivePreview {
                     hasFirstFrame = false
@@ -1670,6 +2247,13 @@ final class AppModel: ObservableObject {
             if !monitorSwitch.matches(target) {
                 recoverPreviewAfterFocusFailure("The selected window moved to another display. Select it again to preview it there.")
             }
+        }
+        shortcutHasWindows = backgroundSince == nil
+        shortcutSnapshotTimeout?.cancel()
+        shortcutSnapshotTimeout = nil
+        defer {
+            if activeWindow != nil && shortcutHasWindows { rememberWorkspace() }
+            advanceShortcut()
         }
         streamWindowList = list
         if layer == .hub {
@@ -1736,10 +2320,15 @@ final class AppModel: ObservableObject {
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
         if privacyPhysical != physical { privacyPhysical = physical }
+        privacyReported = true
+        syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
+            cancelShortcut()
             let adapted = Self.forThisDevice(error)
             vdisplayError = adapted
             showToast(adapted)
+        } else {
+            advanceShortcut()
         }
     }
 
@@ -1770,6 +2359,7 @@ final class AppModel: ObservableObject {
               let pref = try? JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8)) else { return }
         vdisplayPreferences = pref
         hasVdisplayPreferences = true
+        syncLockOnDisconnectIfNeeded()
         maybeOpenNoDisplayPrompt()
     }
 
@@ -1866,6 +2456,52 @@ final class AppModel: ObservableObject {
         if self.relayOnly != relayOnly {
             self.relayOnly = relayOnly
             defaults.set(relayOnly, forKey: "relay_only")
+        }
+    }
+
+    func onRelativeMouse(_ active: Bool) {
+        guard sessionIsAlive else { return }
+        if remoteRelativeMouse != active {
+            remoteRelativeMouse = active
+        }
+    }
+
+    func onImeTarget(seq: UInt32, field: UInt32) {
+        guard sessionIsAlive else { return }
+        let previous = autoImePolicy.activeField
+        let action = autoImePolicy.onTarget(seq: seq, field: field, enabled: feedbackPrefs.tapTextAutoIme)
+        if seq == 0 && field == 0 {
+            // A manual route takeover keeps the same session token and may skip connecting.
+            // The new stream must advertise touch and driver status again.
+            resetHostInputCapabilities()
+        } else if previous != 0 && previous != autoImePolicy.activeField {
+            retireDirectIme()
+        }
+        if action != .none {
+            onAutoImeAction(action)
+        }
+    }
+
+    func onLockState(locked: Bool, canUnlock: Bool) {
+        guard sessionIsAlive else { return }
+        let hostId = activeDevice?.id ?? ""
+        let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
+        let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
+        if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
+        if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
+        if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
+            let secret = cred.secret
+            let isPin = cred.meta.isPin
+            io.async {
+                self.bridge.sendUnlock(secret: secret, isPin: isPin, auto: true)
+            }
+        }
+    }
+
+    func onUnlockResult(ok: Bool, reason: UInt8) {
+        guard sessionIsAlive else { return }
+        if !ok {
+            showToast(AutoUnlockPolicy.failureMessage(reason: reason, isEnglish: isEnglish))
         }
     }
 }

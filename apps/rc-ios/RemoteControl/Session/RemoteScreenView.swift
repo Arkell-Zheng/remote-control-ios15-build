@@ -14,6 +14,8 @@ final class ZoomBadgeState: ObservableObject {
 final class ScreenController: ObservableObject {
     @Published var zoomed = false
     @Published var capturingMouse = false
+    @Published var mouseLockPaused = false
+    func cancelPausedMouseLock() { view?.cancelPausedMouseLock() }
     let zoomBadge = ZoomBadgeState()
     weak var view: RemoteScreenView?
 
@@ -91,8 +93,36 @@ final class RemoteScreenView: UIView {
     }
 
     private weak var mouseLock: MouseLockController?
+    private var autoMouseLock = AutoMouseLockPolicy()
+    private var pendingImeTapProbe = false
+    private var retiredTapEpoch: UInt64?
     var canCaptureMouse: Bool {
         canSendInput && isActive && video.isHost(self) && window?.isKeyWindow == true
+    }
+
+    private var canAutoCaptureMouse: Bool {
+        guard canCaptureMouse,
+              let window,
+              let presenter = window.rootViewController, presenter.presentedViewController == nil,
+              let mouse = GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil,
+              let scene = window.windowScene, scene.pointerLockState != nil, !AppModel.isWindowed(scene)
+        else { return false }
+        return true
+    }
+
+    private var canProbeIme: Bool {
+        guard let model,
+              canSendInput,
+              model.feedbackPrefs.tapTextAutoIme,
+              !model.hostMac,
+              !model.remoteRelativeMouse,
+              mouseLock == nil,
+              modifiers?.anyActive != true,
+              heldKeys.isEmpty,
+              !pointerHovering,
+              pointerTouch == nil
+        else { return false }
+        return true
     }
 
     func mouseLockText(_ zh: String, _ en: String) -> String { model?.tr(zh, en) ?? en }
@@ -105,28 +135,94 @@ final class RemoteScreenView: UIView {
         onToast(mouseLockText("请让本应用独占 iPad 全屏后再锁定鼠标。", "Use the app full screen on iPad to lock the mouse."))
     }
 
-    func startMouseLock() {
+    private var mouseSyncScheduled = false
+    private weak var manualMouse: GCMouse?
+
+    // Present/dismiss outside updateUIView and only act on the current session's latest state.
+    func scheduleMouseLockSync() {
+        guard !mouseSyncScheduled, let model, isActive, inputEnabled,
+              model.remoteRelativeMouse || autoMouseLock.hostRequested || autoMouseLock.isLocked || autoMouseLock.manualPaused else { return }
+        let token = model.sessionGeneration
+        mouseSyncScheduled = true
+        DispatchQueue.main.async { [weak self, weak model] in
+            guard let self else { return }
+            self.mouseSyncScheduled = false
+            guard let model, model.matchesSessionToken(token), self.canCaptureMouse else { return }
+            let action = self.autoMouseLock.onHostRelativeMouse(
+                active: model.remoteRelativeMouse, canAutoLock: self.mouseLock == nil && self.canAutoCaptureMouse,
+                cursorVisible: model.cursorVisible, escapeHeld: self.mouseLock?.escapeHeld == true
+            )
+            switch action {
+            case .startAutoLock:
+                self.startMouseLock(automatic: true)
+            case .resumeManualLock:
+                guard let mouse = self.manualMouse, GCMouse.mice().contains(where: { $0 === mouse }) else {
+                    self.cancelPausedMouseLock()
+                    return
+                }
+                self.startMouseLock(resuming: mouse)
+            case .pauseManualLock, .stopAutoLock:
+                self.mouseLock?.stop(userInitiated: false)
+            case .none:
+                break
+            }
+        }
+    }
+
+    func cancelPausedMouseLock() {
+        guard autoMouseLock.manualPaused else { return }
+        autoMouseLock.didEndLock(userInitiated: true)
+        manualMouse = nil
+        publishMouseState()
+    }
+
+    private func publishMouseState() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let controller = self.controller, controller.view === self else { return }
+            if controller.capturingMouse != self.autoMouseLock.isLocked {
+                controller.capturingMouse = self.autoMouseLock.isLocked
+            }
+            if controller.mouseLockPaused != self.autoMouseLock.manualPaused {
+                controller.mouseLockPaused = self.autoMouseLock.manualPaused
+            }
+        }
+    }
+
+    func resetAutoMouseLock() {
+        autoMouseLock.reset()
+        manualMouse = nil
+        publishMouseState()
+    }
+
+    func startMouseLock(automatic: Bool = false, resuming: GCMouse? = nil) {
         guard canCaptureMouse, mouseLock == nil, let model, let window,
               let presenter = window.rootViewController, presenter.presentedViewController == nil else { return }
-        guard let mouse = GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil else {
-            onToast(mouseLockText("请先连接支持相对移动的外接鼠标。", "Connect a mouse that supports relative movement first."))
+        guard let mouse = resuming ?? GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil else {
+            if !automatic {
+                onToast(mouseLockText("请先连接支持相对移动的外接鼠标。", "Connect a mouse that supports relative movement first."))
+            }
             return
         }
         guard let scene = window.windowScene, scene.pointerLockState != nil, !AppModel.isWindowed(scene) else {
-            reportLockUnavailable()
+            if !automatic {
+                reportLockUnavailable()
+            }
             return
         }
         cancelInput()
         modifiers?.releaseAll()
         let token = model.sessionGeneration
-        let lock = MouseLockController(screen: self, mouse: mouse) { [weak model] in
+        let lock = MouseLockController(screen: self, mouse: mouse, automatic: automatic) { [weak model] in
             model?.matchesSessionToken(token) == true
         }
         mouseLock = lock
-        controller?.capturingMouse = true
-        lock.didFinish = { [weak self, weak model] in
+        manualMouse = automatic ? nil : mouse
+        autoMouseLock.didStartLock(automatic: automatic, cursorVisible: model.cursorVisible)
+        publishMouseState()
+        lock.didFinish = { [weak self, weak model] userInitiated in
             guard let self else { return }
             self.mouseLock = nil
+            self.autoMouseLock.didEndLock(userInitiated: userInitiated)
             if model?.matchesSessionToken(token) == true {
                 self.releaseHardwareKeys()
             } else {
@@ -134,7 +230,8 @@ final class RemoteScreenView: UIView {
                 self.heldKeys.removeAll()
                 self.pendingWin = nil
             }
-            self.controller?.capturingMouse = false
+            if !self.autoMouseLock.manualPaused { self.manualMouse = nil }
+            self.publishMouseState()
             self.updateCursor()
         }
         updateCursor()
@@ -166,6 +263,8 @@ final class RemoteScreenView: UIView {
 
     private enum Route { case none, trackpad, direct }
 
+    private var nativeFingers = FingerFrame()
+    private var nativeToken: UInt64 = 0
     private var active: [UITouch] = []
     private var route = Route.none
     private var lastMouseSentMs: Double = 0
@@ -289,6 +388,10 @@ final class RemoteScreenView: UIView {
             self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil
         )
 
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(mouseDisconnected(_:)), name: .GCMouseDidDisconnect, object: nil
+        )
+
         // Trackpad and mouse only: an Apple Pencil hovering above the screen is not the mouse.
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
@@ -313,6 +416,10 @@ final class RemoteScreenView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    @objc private func mouseDisconnected(_ notification: Notification) {
+        if let mouse = notification.object as? GCMouse, mouse === manualMouse { cancelPausedMouseLock() }
+    }
+
     /// Going to the background: a held-back tap must not click later, nothing stays pressed.
     @objc private func appWillLeave() {
         cancelInput()
@@ -320,6 +427,7 @@ final class RemoteScreenView: UIView {
 
     /// Spotlight or a system alert can interrupt input without ending the UIKit touches.
     @objc private func appWillResignActive() {
+        if isActive && video.isHost(self) { model?.retireDirectIme() }
         cancelInput()
     }
 
@@ -354,7 +462,7 @@ final class RemoteScreenView: UIView {
 
     private func relayout() {
         pan = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
-        let focus = touchMode == .direct ? lastTapNorm : cursorNorm
+        let focus = touchMode == .trackpad ? cursorNorm : lastTapNorm
         let lift = ImeLift.compute(
             focusNorm: focus,
             container: container,
@@ -471,7 +579,7 @@ final class RemoteScreenView: UIView {
         guard canSendInput else { return }
         stopScrollMomentum()
         trackpad.flushPendingTap()
-        if touchMode == .direct { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
+        if touchMode != .trackpad { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
     }
 
     private func toStream(_ p: CGPoint) -> CGPoint? {
@@ -502,12 +610,14 @@ final class RemoteScreenView: UIView {
         } else {
             position = nil
         }
-        let hideSystemPointer = touchMode == .trackpad && position != nil
+        // Hover and external mouse clicks use the native iPad pointer, not a second software cursor.
+        let externalPointer = pointerHovering || pointerTouch != nil
+        let hideSystemPointer = !externalPointer && touchMode == .trackpad && position != nil
         if hideSystemPointer != systemPointerHidden {
             systemPointerHidden = hideSystemPointer
             pointerInteraction?.invalidate()
         }
-        guard mouseLock == nil, hoverFrame == nil, let position, let pos = toScreen(position) else {
+        guard !externalPointer, mouseLock == nil, hoverFrame == nil, let position, let pos = toScreen(position) else {
             cursorLayer.isHidden = true
             fallbackCursorLayer.isHidden = true
             return
@@ -769,6 +879,62 @@ final class RemoteScreenView: UIView {
         if touchMode == .trackpad { bridge.mouseMove(cursorNorm.x, cursorNorm.y) }
     }
 
+    // MARK: - Native touch
+
+    private var nativeHold: DispatchWorkItem?
+
+    private func cancelNativeFingers() {
+        nativeHold?.cancel()
+        nativeHold = nil
+        if nativeFingers.cancelAll() {
+            bridge.touchFrame([], sessionToken: nativeToken)
+        }
+        nativeToken = 0
+    }
+
+    private func nativeSample(_ touches: Set<UITouch>, phase: FingerFrame.Phase) {
+        guard touchMode == .native, penTouch == nil else { return }
+        guard let model, model.touchCapable, model.touchMode == .native, !model.sessionSheetPresented,
+              video.isHost(self), nativeToken == 0 || nativeToken == model.sessionGeneration,
+              let frame = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan)
+        else { cancelNativeFingers(); return }
+        let points: [(ObjectIdentifier, CGPoint)] = touches.compactMap { touch in
+            guard touch.type == .direct else { return nil }
+            let point = touch.location(in: self)
+            guard phase != .down || frame.contains(point), let norm = toStream(point) else { return nil }
+            return (ObjectIdentifier(touch), norm)
+        }
+        if phase == .up, let final = nativeFingers.finalMove(points) {
+            bridge.touchFrame(final, sessionToken: nativeToken)
+        }
+        guard let contacts = nativeFingers.update(points, phase: phase) else { return }
+        if !nativeFingers.holding {
+            nativeHold?.cancel()
+            nativeHold = nil
+        }
+        if phase == .down {
+            nativeToken = model.sessionGeneration
+            model.retireDirectIme()
+            if let first = contacts.first { lastTapNorm = first.point }
+            if nativeFingers.holding {
+                let token = nativeToken
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.nativeFingers.holding, self.nativeToken == token,
+                          self.model?.matchesSessionToken(token) == true, self.canSendInput else { return }
+                    self.onHoldBuzz()
+                }
+                nativeHold = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(580), execute: work)
+            }
+        }
+        bridge.touchFrame(contacts, sessionToken: nativeToken)
+        if nativeFingers.isEmpty {
+            nativeToken = 0
+            releaseModifiersHandler()
+            if hasTypingOverlay { relayout() }
+        }
+    }
+
     // MARK: - UIKit touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -787,12 +953,13 @@ final class RemoteScreenView: UIView {
         for t in touches where t.type != .pencil {
             if t.type == .indirectPointer {
                 pointerBegan(t, event: event)
-            } else if penTouch == nil {
+            } else if penTouch == nil && touchMode != .native {
                 active.append(t)
                 added = true
             }
             // While the pen is down a palm or finger is ignored, as on Android.
         }
+        nativeSample(touches, phase: .down)
         guard added else { return }
         if route == .none {
             beginGesture(brakedMomentum: brakedMomentum)
@@ -823,6 +990,7 @@ final class RemoteScreenView: UIView {
                 moved = true
             }
         }
+        nativeSample(touches, phase: .move)
         if moved && route != .none { updateGesture() }
     }
 
@@ -851,6 +1019,7 @@ final class RemoteScreenView: UIView {
                 fingerLifted = true
             }
         }
+        nativeSample(touches, phase: cancelled ? .cancel : .up)
         guard fingerLifted, route != .none else { return }
         if cancelled {
             // The system took the touches (a notification, a system gesture): nothing stays held.
@@ -930,7 +1099,9 @@ final class RemoteScreenView: UIView {
     /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
     /// hardware key in progress ends.
     func cancelInput() {
-        mouseLock?.stop()
+        pendingImeTapProbe = false
+        cancelPausedMouseLock()
+        mouseLock?.stop(userInitiated: false)
         endPencilHover()
         stopScrollMomentum()
         directCursorFadeTimer?.invalidate()
@@ -944,6 +1115,8 @@ final class RemoteScreenView: UIView {
     }
 
     private func cancelGesture() {
+        retiredTapEpoch = nil
+        cancelNativeFingers()
         pendingDirectFocus = nil
         switch route {
         case .trackpad: trackpad.onGestureFinally()
@@ -1147,7 +1320,8 @@ final class RemoteScreenView: UIView {
         trackpad.flushPendingTap()
         // The pen owns the screen, as on Android: a finger gesture in progress ends (buttons
         // come up) and fingers are ignored until the pen lifts.
-        if route != .none { cancelGesture() }
+        if route != .none || !nativeFingers.isEmpty { cancelGesture() }
+        model?.retireDirectIme()
         penTouch = t
         lastPenNorm = n
         // Windows consumes the eraser flag on the whole contact, from down through up.
@@ -1405,6 +1579,7 @@ final class RemoteScreenView: UIView {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.window != nil, self.isActive, self.model?.layer == .fullscreen else { return }
                     _ = self.becomeFirstResponder()
+                    self.scheduleMouseLockSync()
                 }
             }
             setNeedsLayout()
@@ -1493,6 +1668,10 @@ final class RemoteScreenView: UIView {
     }
 
     private func hardwareKeyDown(_ s: Int) {
+        if s == Scan.esc, let mouseLock {
+            guard !heldKeys.contains(s) else { return }
+            mouseLock.beginEscapeHold()
+        }
         // The key bar already holds this modifier down on the computer.
         if holdsBackWin && Self.winScans.contains(s) {
             if pendingWin == nil && !heldKeys.contains(s) {
@@ -1509,13 +1688,14 @@ final class RemoteScreenView: UIView {
         }
         if Self.modifierScans.contains(s) { modifiers?.setHardwareModifier(s, down: true) } else { bridge.key(s, down: true) }
         heldKeys.insert(s)
-        if !Self.modifierScans.contains(s) && !Self.toggleScans.contains(s) {
+        if !Self.modifierScans.contains(s) && !Self.toggleScans.contains(s) && !(s == Scan.esc && mouseLock != nil) {
             startKeyRepeat(s)
         }
     }
 
     /// True when a non-modifier key came up.
     private func hardwareKeyUp(_ s: Int, cancelled: Bool) -> Bool {
+        if s == Scan.esc { mouseLock?.endEscapeHold() }
         if s == repeatingScan { stopKeyRepeat() }
         if s == pendingWin {
             pendingWin = nil
@@ -1542,6 +1722,7 @@ final class RemoteScreenView: UIView {
     /// Lifts every hardware key the computer still holds and drops a held-back Cmd: UIKit may
     /// never end the presses that were down when the app or the screen lost the keyboard.
     private func releaseHardwareKeys() {
+        mouseLock?.endEscapeHold()
         stopKeyRepeat()
         pendingWin = nil
         pendingWinUsed = false
@@ -1608,7 +1789,18 @@ extension RemoteScreenView: TrackpadCallbacks {
         if route == .direct {
             mouseMoveThrottled(cursorNorm, force: true)
         }
-        bridge.mouseButton(button, down: down)
+        if button == 0 && !down && pendingImeTapProbe {
+            pendingImeTapProbe = false
+            if let model, model.canSendSessionInput, model.feedbackPrefs.tapTextAutoIme {
+                model.sendImeTapUp()
+                return
+            }
+        }
+        // A pending trackpad click already retired the old candidate when the finger lifted.
+        // Flushing it before the first new character must not invalidate that character.
+        let alreadyRetired = button == 0 && down && retiredTapEpoch != nil && retiredTapEpoch == model?.imeEpoch
+        if down { retiredTapEpoch = nil }
+        bridge.mouseButton(button, down: down, resetIme: !alreadyRetired)
         if down && route != .none { pressedInGesture = true }
     }
 
@@ -1626,6 +1818,9 @@ extension RemoteScreenView: TrackpadCallbacks {
 
     func onTapHaptic() {
         playFeedbackHaptic(level: activeGestureHapticLevel, style: .light)
+        if canProbeIme {
+            pendingImeTapProbe = true
+        }
     }
 
     func onLongPressRightBuzz() {
@@ -1646,6 +1841,8 @@ extension RemoteScreenView: TrackpadCallbacks {
     }
 
     func schedulePendingTapFlush(token: Int64, delayMs: Int64) {
+        model?.retireDirectIme()
+        retiredTapEpoch = model?.imeEpoch
         pendingTapTimer?.invalidate()
         pendingTapTimer = Timer.scheduledTimer(
             timeInterval: Double(delayMs) / 1000,
@@ -1749,8 +1946,7 @@ extension RemoteScreenView: UIPencilInteractionDelegate {
 }
 
 extension RemoteScreenView: UIPointerInteractionDelegate {
-    /// In trackpad mode the host cursor is drawn on the picture: the iPad's own pointer hides,
-    /// so there is one cursor, not two. Direct mode keeps the system pointer.
+    /// Touch emulation can hide the iPad pointer; physical hover uses the system pointer.
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
         systemPointerHidden ? UIPointerStyle.hidden() : nil
     }
@@ -1783,7 +1979,7 @@ struct RemoteScreen: UIViewRepresentable {
 
     func updateUIView(_ v: RemoteScreenView, context: Context) {
         v.isActive = active
-        v.inputEnabled = active && model.canSendSessionInput
+        v.inputEnabled = active && model.canSendSessionInput && !model.sessionSheetPresented
         if active && model.layer == .fullscreen {
             RcBridge.shared.video.claimHost(v)
         }
@@ -1808,6 +2004,7 @@ struct RemoteScreen: UIViewRepresentable {
         }
         // Last, so the sizes above are current when the window is framed.
         v.setWindowFocus(Self.windowFocusTarget(model), currentMonitor: model.currentMonitor)
+        v.scheduleMouseLockSync()
     }
 
     /// The active window (fullscreen opened from a window card) with its monitor's size.
@@ -1828,6 +2025,7 @@ struct RemoteScreen: UIViewRepresentable {
     static func dismantleUIView(_ v: RemoteScreenView, coordinator: ()) {
         v.isActive = false
         v.cancelInput()
+        v.resetAutoMouseLock()
         RcBridge.shared.video.releaseHost(v)
     }
 }

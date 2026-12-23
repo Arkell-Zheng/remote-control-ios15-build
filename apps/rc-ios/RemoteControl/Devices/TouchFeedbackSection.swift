@@ -31,6 +31,30 @@ struct TouchFeedbackSection: View {
         )
     }
 
+    private var threeFingerAutoImeBinding: Binding<Bool> {
+        Binding(
+            get: { model.feedbackPrefs.threeFingerAutoIme },
+            set: { next in
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                var prefs = model.feedbackPrefs
+                prefs.threeFingerAutoIme = next
+                model.updateFeedbackPrefs(prefs)
+            }
+        )
+    }
+
+    private var tapTextAutoImeBinding: Binding<Bool> {
+        Binding(
+            get: { model.feedbackPrefs.tapTextAutoIme },
+            set: { next in
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                var prefs = model.feedbackPrefs
+                prefs.tapTextAutoIme = next
+                model.updateFeedbackPrefs(prefs)
+            }
+        )
+    }
+
     var body: some View {
         Section {
             matrix
@@ -47,6 +71,20 @@ struct TouchFeedbackSection: View {
                 Label(
                     model.tr("缩放平移轮盘", "Zoom Pan Wheel"),
                     systemImage: "arrow.up.and.down.and.arrow.left.and.right"
+                )
+            }
+
+            Toggle(isOn: threeFingerAutoImeBinding) {
+                Label(
+                    model.tr("三指轻点直接弹出系统键盘", "Three-Finger Tap Opens System Keyboard"),
+                    systemImage: "keyboard"
+                )
+            }
+
+            Toggle(isOn: tapTextAutoImeBinding) {
+                Label(
+                    model.tr("点击输入框自动弹出键盘", "Auto-Open Keyboard on Text Fields"),
+                    systemImage: "character.cursor.ibeam"
                 )
             }
 
