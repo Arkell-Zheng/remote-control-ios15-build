@@ -52,7 +52,10 @@ pub async fn default_route() -> Option<DefaultRouteDetails> {
     #[cfg(target_os = "android")]
     let res = android::default_route().await;
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_env = "ohos")]
+    let res: Result<Option<DefaultRouteDetails>, Error> = Ok(None);
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     let res = sane::default_route().await;
 
     res.ok().flatten()

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.5.1",
+  "description": "Remote Control mobile client",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "libentry.so": "file:./src/main/cpp/types/libentry"
+  }
+}

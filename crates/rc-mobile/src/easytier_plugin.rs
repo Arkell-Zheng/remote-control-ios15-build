@@ -67,47 +67,85 @@ pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<Vec
     Ok(out)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod native {
     use super::*;
-    use std::{ffi::{CStr, CString, c_char}, os::unix::{ffi::OsStrExt, fs::MetadataExt}, sync::OnceLock};
+    use std::{ffi::{CStr, CString, c_char}, sync::OnceLock};
+    #[cfg(target_os = "android")]
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     type Start = unsafe extern "C" fn(*const c_char) -> i32;
     type Stop = unsafe extern "C" fn() -> i32;
     type Status = unsafe extern "C" fn() -> *mut c_char;
     type Free = unsafe extern "C" fn(*mut c_char);
     pub struct Api { start: Start, stop: Stop, forward: Start, status: Status, free: Free }
     // One process-lifetime reference, including an unusable ABI. Never unload running Rust.
-    static API: OnceLock<Option<(u64, Api)>> = OnceLock::new();
+    static API: OnceLock<std::result::Result<(u64, Api), String>> = OnceLock::new();
+
+    unsafe fn last_dlerror() -> String {
+        let err = unsafe { libc::dlerror() };
+        if err.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+        }
+    }
 
     impl Api {
         pub fn load(path: &Path) -> Result<&'static Self> {
-            let cpath = CString::new(path.as_os_str().as_bytes())?;
-            let meta = path.symlink_metadata()?;
-            ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
-            let inode = meta.ino();
-            API.get_or_init(|| unsafe {
+            #[cfg(target_os = "android")]
+            let (cpath, inode) = {
+                let cpath = CString::new(path.as_os_str().as_bytes())?;
+                let meta = path.symlink_metadata()?;
+                ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
+                (cpath, meta.ino())
+            };
+            #[cfg(target_env = "ohos")]
+            let (cpath, inode) = {
+                let _ = path;
+                (CString::new("librc_easytier.so")?, 0u64)
+            };
+            let res = API.get_or_init(|| unsafe {
+                let _ = libc::dlerror();
                 let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-                if handle.is_null() { return None; }
+                if handle.is_null() {
+                    return Err(format!("dlopen failed: {}", last_dlerror()));
+                }
                 macro_rules! symbol {
                     ($name:expr, $ty:ty) => {{
+                        let _ = libc::dlerror();
                         let p = libc::dlsym(handle, $name.as_ptr());
-                        if p.is_null() { return None; }
+                        if p.is_null() {
+                            return Err(format!("dlsym {:?} failed: {}", $name, last_dlerror()));
+                        }
                         std::mem::transmute::<*mut libc::c_void, $ty>(p)
                     }}
                 }
-                Some((inode, Api {
+                Ok((inode, Api {
                     start: symbol!(c"rc_et_start", Start), stop: symbol!(c"rc_et_stop", Stop),
                     forward: symbol!(c"rc_et_ensure_forward", Start),
                     status: symbol!(c"rc_et_status_json", Status), free: symbol!(c"rc_et_free_string", Free),
                 }))
-            }).as_ref().filter(|(id, _)| *id == inode).map(|(_, api)| api)
-                .ok_or_else(|| anyhow::anyhow!("plugin load or ABI failure; restart after reinstall"))
+            });
+            match res {
+                Ok((id, api)) if *id == inode => Ok(api),
+                Ok(_) => anyhow::bail!("plugin load or ABI failure; restart after reinstall"),
+                Err(e) => anyhow::bail!("plugin load or ABI failure: {e}"),
+            }
         }
 
         pub fn start(&self, cfg: &str) -> Result<()> {
             let cfg = CString::new(cfg)?;
             let r = unsafe { (self.start)(cfg.as_ptr()) };
-            ensure!(r == 0, "plugin start failed ({r})");
+            if r != 0 {
+                let detail = self
+                    .status_value()
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned));
+                match detail {
+                    Some(msg) => anyhow::bail!("plugin start failed ({r}): {msg}"),
+                    None => anyhow::bail!("plugin start failed ({r})"),
+                }
+            }
             let val = self.status_value()?;
             ensure!(val["running"].as_bool() == Some(true), "plugin is not running");
             Ok(())
@@ -143,17 +181,17 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use native::Api;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 pub struct Api;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 impl Api {
-    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("Android plugin unavailable") }
-    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("Android plugin unavailable") }
-    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
-    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("Android plugin unavailable") }
+    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("EasyTier plugin unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 

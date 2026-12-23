@@ -856,7 +856,7 @@ impl Peer {
         // only restarts it if that dial still advertised HEVC.
         let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
         let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: hevc | if cfg!(any(target_os = "android", target_env = "ohos")) { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -1594,7 +1594,7 @@ async fn run_session(
     if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             crate::audio::set_thread_nice(-4);
             while let Some(d) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {

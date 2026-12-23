@@ -1,0 +1,42 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "mainElement": "EntryAbility",
+    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "compressNativeLibs": true,
+    "pages": "$profile:main_pages",
+    "requestPermissions": [
+      { "name": "ohos.permission.INTERNET" },
+      { "name": "ohos.permission.GET_NETWORK_INFO" },
+      { "name": "ohos.permission.VIBRATE" },
+      { "name": "ohos.permission.GYROSCOPE" },
+      { "name": "ohos.permission.LOCK_WINDOW_CURSOR" },
+      { "name": "ohos.permission.ACCESS_BIOMETRIC" },
+      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:mic_reason",
+        "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
+      }
+    ],
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "label": "$string:app_name",
+        "icon": "$media:app_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "launchType": "singleton",
+        "backgroundModes": ["dataTransfer"],
+        "skills": [
+          { "entities": ["entity.system.home"], "actions": ["ohos.want.action.home"] }
+        ]
+      }
+    ]
+  }
+}

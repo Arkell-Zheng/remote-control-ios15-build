@@ -354,10 +354,10 @@ fun HubScreen(
         if (droppedWin != null && droppedTarget != null) {
             val st = latestState
             val targetMonIdx = droppedTarget.targetMonitorIndex
-            val targetMon = st.monitors.firstOrNull { it.index == targetMonIdx }
-            if (targetMon != null) {
+            val targetPos = st.monitors.indexOfFirst { it.index == targetMonIdx }
+            if (targetPos >= 0) {
                 playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-                val monTitle = s.monitorTitle(targetMon.index, targetMon.primary, targetMon.isVirtual, targetMon.slot)
+                val monTitle = s.monitorTitle(st.monitors, targetPos)
                 val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
                 if (droppedWin.monitor == targetMonIdx) {
                     if (st.currentMonitorIndex != targetMonIdx) {
@@ -1051,7 +1051,7 @@ private fun MonitorSpacesPill(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            monitors.forEach { m ->
+            monitors.forEachIndexed { pos, m ->
                 val active = m.index == currentIndex
                 val isDropHot = hotMonitorIndex == m.index
                 val kindLabel = s.monitorKind(m.kind)
@@ -1110,7 +1110,7 @@ private fun MonitorSpacesPill(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
-                        text = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot),
+                        text = s.monitorTitle(monitors, pos),
                         color = textColor,
                         style = TextStyle(
                             fontSize = 12.5.sp,

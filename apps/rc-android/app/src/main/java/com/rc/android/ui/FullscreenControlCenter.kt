@@ -479,8 +479,8 @@ private fun ControlCenterRootPage(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (state.monitors.isNotEmpty()) {
-                val monOptions = state.monitors.mapIndexed { idx, m ->
-                    idx to s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
+                val monOptions = state.monitors.mapIndexed { idx, _ ->
+                    idx to s.monitorTitle(state.monitors, idx)
                 }
                 P2SegmentedBar(
                     options = monOptions,
@@ -704,7 +704,7 @@ private fun ControlCenterDisplayPage(
         } else {
             monitors.forEachIndexed { i, m ->
                 val isCurrent = i == currentIndex
-                val title = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
+                val title = s.monitorTitle(monitors, i)
                 val kind = s.monitorKind(m.kind)
                 val spec = buildString {
                     append("${m.width}×${m.height} · ${m.hz} Hz${m.scaleLabel}")

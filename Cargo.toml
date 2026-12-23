@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
+members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "crates/rc-ohos", "spikes/nettest", "spikes/netshape"]
 exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch", "vendor/noq-proto", "vendor/winit"]
 
 [workspace.package]
@@ -116,6 +116,33 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "none"
+
+# Fast-compiling optimized profile for HarmonyOS static library `librc_ohos.a`.
+# Keep `strip = "none"` because static library symbols are needed by the C++ linker.
+[profile.ohos-fast]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = "none"
+
+[profile.ohos-fast.package."*"]
+opt-level = 2
+
+[profile.ohos-fast.package.rc-stream]
+opt-level = 3
+
+[profile.ohos-fast.package.rc-audio]
+opt-level = 3
+
+[profile.ohos-fast.package.noq-proto]
+opt-level = 3
+
+[profile.ohos-fast.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.ohos-fast.package.rusty-opus]
+opt-level = 3
 
 # Our relay needs hooks iroh-relay does not have (see vendor/iroh-relay/PATCHES.md).
 # iroh's client side uses the same crate, so everything builds against the patched copy.

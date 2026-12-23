@@ -48,6 +48,12 @@ fn calc_v6_scope_id(addr: &Ipv6Addr, ifindex: u32) -> u32 {
 }
 
 pub fn interfaces() -> Vec<Interface> {
+    #[cfg(target_env = "ohos")]
+    {
+        return unix_interfaces();
+    }
+    #[cfg(not(target_env = "ohos"))]
+    {
     let mut ifaces = Vec::new();
     // Fill ifaces via netlink first
     // If netlink fails, fallback to unix_interfaces
@@ -164,4 +170,5 @@ pub fn interfaces() -> Vec<Interface> {
         }
     }
     ifaces
+    }
 }

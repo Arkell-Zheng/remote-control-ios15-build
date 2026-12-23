@@ -7,6 +7,7 @@ const tag = process.env.TAG || '';
 const exePath = process.env.EXE_PATH || '';
 const apkPath = (process.env.APK_PATH || '').trim();
 const ipaPath = (process.env.IPA_PATH || '').trim();
+const hapPath = (process.env.HAP_PATH || '').trim();
 const assetsDir = (process.env.ASSETS_DIR || '').trim();
 const manifestOut = process.env.OUT_MANIFEST !== undefined ? process.env.OUT_MANIFEST.trim() : 'latest.json';
 const githubRepo = process.env.GITHUB_REPO || '';
@@ -23,7 +24,7 @@ const macOut = (process.env.OUT_MACOS_MANIFEST ?? 'latest-macos.json').trim();
 const inheritMac = process.env.INHERIT_MACOS === '1';
 
 function stripTagPrefix(rawTag) {
-  return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|relay-)?v/, '');
+  return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|ohos-|relay-)?v/, '');
 }
 
 function resolveReleaseNotes(rawTag, version) {
@@ -405,7 +406,7 @@ async function syncCnb() {
       assets.set(entry.name, path.join(assetsDir, entry.name));
     }
   }
-  for (const p of [exePath, apkPath, ipaPath, ...Object.values(zipPaths)]) {
+  for (const p of [exePath, apkPath, ipaPath, hapPath, ...Object.values(zipPaths)]) {
     if (p) assets.set(path.basename(p), p);
   }
   const rel = await ensureRelease(tag, tag, branch,

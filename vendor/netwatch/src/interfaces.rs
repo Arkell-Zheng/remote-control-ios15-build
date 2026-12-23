@@ -23,6 +23,9 @@ use crate::ip::{LocalAddresses, is_link_local};
 #[cfg(netdev)]
 mod netdev_impl;
 
+#[cfg(target_env = "ohos")]
+pub use self::netdev_impl::set_ohos_local_v4_subnets;
+
 #[cfg(bsd)]
 pub(super) mod bsd;
 #[cfg(any(target_os = "linux", target_os = "android"))]

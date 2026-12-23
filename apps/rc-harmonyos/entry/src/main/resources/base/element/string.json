@@ -1,0 +1,9 @@
+{
+  "string": [
+    { "name": "mic_reason", "value": "Send your voice to the connected computer only when you turn on the remote microphone." },
+    { "name": "devices", "value": "Devices" },
+    { "name": "refresh", "value": "Refresh" },
+    { "name": "searching", "value": "Searching…" },
+    { "name": "intro", "value": "Open Remote Control on a computer on this network, or add it using a code." }
+  ]
+}

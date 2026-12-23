@@ -27,6 +27,18 @@ use crate::ip::{LocalAddresses, is_link_local, is_private, is_private_v6};
 const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
 
+#[cfg(target_env = "ohos")]
+static OHOS_LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(std::net::Ipv4Addr, u8)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Stores IPv4 subnets reported by HarmonyOS when `netdev` cannot enumerate interfaces.
+#[cfg(target_env = "ohos")]
+pub fn set_ohos_local_v4_subnets(subnets: Vec<(std::net::Ipv4Addr, u8)>) {
+    *OHOS_LOCAL_V4_SUBNETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
 /// Converts netdev's IPv6 address flags into our mirrored [`Ipv6AddrFlags`].
 ///
 /// This is a free function rather than a `From` impl on purpose: a public
@@ -110,7 +122,60 @@ pub(super) async fn get_state() -> State {
     }
 
     #[cfg(not(target_os = "windows"))]
-    let default_route_interface = super::default_route_interface().await;
+    #[cfg_attr(target_env = "ohos", allow(unused_mut))]
+    let mut default_route_interface = super::default_route_interface().await;
+
+    #[cfg(target_env = "ohos")]
+    let mut local_addresses = local_addresses;
+
+    #[cfg(target_env = "ohos")]
+    if !have_v4 || local_addresses.regular.is_empty() {
+        let reported = OHOS_LOCAL_V4_SUBNETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut fallback_nets = Vec::new();
+        for (ip, prefix) in reported {
+            if ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || is_fake_ip_v4(ip)
+                || !(1..=32).contains(&prefix)
+            {
+                continue;
+            }
+            if let Ok(net) = ipnet::Ipv4Net::new(ip, prefix)
+                && !fallback_nets.contains(&net)
+            {
+                fallback_nets.push(net);
+            }
+        }
+        if !fallback_nets.is_empty() {
+            let mut addrs: Vec<IpNet> = fallback_nets.iter().copied().map(IpNet::V4).collect();
+            addrs.sort_by_key(IpNet::addr);
+            for net in &fallback_nets {
+                let ip = IpAddr::V4(net.addr());
+                if !local_addresses.regular.contains(&ip) {
+                    local_addresses.regular.push(ip);
+                }
+            }
+            local_addresses.regular.sort();
+            interfaces.insert(
+                String::from("ohos-lan"),
+                Interface {
+                    name: String::from("ohos-lan"),
+                    index: 0,
+                    flags: IFF_UP,
+                    mac_addr: None,
+                    addrs,
+                },
+            );
+            have_v4 = true;
+            if default_route_interface.is_none() {
+                default_route_interface = Some(String::from("ohos-lan"));
+            }
+        }
+    }
 
     State {
         interfaces,
