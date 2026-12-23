@@ -115,9 +115,11 @@ mod view;
 mod vp;
 #[cfg(all(test, windows))]
 mod display_matrix_tests;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, has_local_stress))]
+#[path = "../../../tools/stress/fullstack_stress_tests.rs"]
 mod fullstack_stress_tests;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, has_local_weak_net))]
+#[path = "../../../tools/stress/weak_net_tests.rs"]
 mod weak_net_tests;
 #[cfg(windows)]
 mod wgc;

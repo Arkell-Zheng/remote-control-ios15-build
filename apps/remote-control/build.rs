@@ -24,6 +24,17 @@ fn linux_ffmpeg() {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(win_mac_desktop)");
     println!("cargo:rustc-check-cfg=cfg(linux_desktop)");
+    println!("cargo:rustc-check-cfg=cfg(has_local_stress)");
+    println!("cargo:rustc-check-cfg=cfg(has_local_weak_net)");
+    for (cfg, file) in [
+        ("has_local_stress", "../../tools/stress/fullstack_stress_tests.rs"),
+        ("has_local_weak_net", "../../tools/stress/weak_net_tests.rs"),
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+        if std::path::Path::new(file).is_file() {
+            println!("cargo:rustc-cfg={cfg}");
+        }
+    }
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     if std::env::var_os("CARGO_FEATURE_DESKTOP").is_some() {
         match os.as_str() {
