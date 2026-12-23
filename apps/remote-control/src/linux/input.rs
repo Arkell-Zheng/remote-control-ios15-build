@@ -15,6 +15,8 @@ pub enum Event {
     Relative { dx: f64, dy: f64 },
     /// Notches, positive right / down. Backends keep fractional wheel deltas.
     Axis { x: f64, y: f64 },
+    /// Trackpad pinch-to-zoom (`MAGNIFY_*` phase, 1/10000 magnification units).
+    Magnify { phase: u8, delta: i16 },
     Text { keysym: u32 },
     ReleaseAll,
 }
@@ -41,6 +43,7 @@ pub fn translate(msg: &Msg, width: u32, height: u32) -> Result<Vec<Event>> {
             if horizontal { Event::Axis { x: notches, y: 0.0 } }
             else { Event::Axis { x: 0.0, y: -notches } }
         }
+        Msg::Magnify { phase, delta } => Event::Magnify { phase, delta },
         Msg::TextInput { ref text } => {
             ensure!(!text.is_empty() && text.bytes().all(|b| (0x20..=0x7e).contains(&b)),
                 "Linux text input requires printable ASCII");

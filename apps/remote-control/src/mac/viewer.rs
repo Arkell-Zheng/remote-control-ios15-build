@@ -34,7 +34,7 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
+    NSControlStateValueOn, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem,
     NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSResponder, NSScreen, NSSecureTextField, NSSlider,
     NSTextAlignment,
@@ -971,6 +971,22 @@ define_class!(
             if h != 0.0 {
                 window::send_input(Msg::Wheel { delta: h.clamp(-32000.0, 32000.0) as i16, horizontal: true });
             }
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, ev: &NSEvent) {
+            if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+            let phase = match ev.phase() {
+                NSEventPhase::Began => crate::proto::MAGNIFY_BEGAN,
+                NSEventPhase::Changed => crate::proto::MAGNIFY_CHANGED,
+                NSEventPhase::Ended => crate::proto::MAGNIFY_ENDED,
+                NSEventPhase::Cancelled => crate::proto::MAGNIFY_CANCELLED,
+                _ => return,
+            };
+            let mag = ev.magnification();
+            if !mag.is_finite() { return; }
+            let delta = (mag * 10_000.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            window::send_input(Msg::Magnify { phase, delta });
         }
 
         #[unsafe(method(resetCursorRects))]

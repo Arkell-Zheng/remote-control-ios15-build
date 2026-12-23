@@ -1218,6 +1218,7 @@ async fn handle(
         | Msg::MouseButton { .. }
         | Msg::MouseDelta { .. }
         | Msg::Wheel { .. }
+        | Msg::Magnify { .. }
         | Msg::Key { .. }
         | Msg::TextInput { .. }
         | Msg::ReleaseAll

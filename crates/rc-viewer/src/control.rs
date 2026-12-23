@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use rc_proto::proto::Msg;
+use rc_proto::proto::{MAGNIFY_CHANGED, Msg};
 
 /// Stale across a writer change on both desktop and mobile. Lock-key sync,
 /// touch frames and releases have endpoint-specific rules.
@@ -16,6 +16,7 @@ pub fn is_common_input(m: &Msg) -> bool {
             | Msg::ImeProbe { .. }
             | Msg::Pen { .. }
             | Msg::Wheel { .. }
+            | Msg::Magnify { .. }
             | Msg::Key { .. }
             | Msg::TextInput { .. }
             | Msg::GamepadState(_)
@@ -72,6 +73,13 @@ impl InputCoalescer {
             (Msg::Wheel { delta, horizontal }, Msg::Wheel { delta: n, horizontal: h })
                 if horizontal == h && delta.signum() == n.signum() =>
             {
+                let Some(sum) = delta.checked_add(*n) else { return false };
+                *n = sum;
+            }
+            (
+                Msg::Magnify { phase: MAGNIFY_CHANGED, delta },
+                Msg::Magnify { phase: MAGNIFY_CHANGED, delta: n },
+            ) => {
                 let Some(sum) = delta.checked_add(*n) else { return false };
                 *n = sum;
             }
@@ -178,6 +186,24 @@ mod tests {
             (Some(7), Msg::Wheel { delta: -1, horizontal: false }),
             (Some(8), Msg::MouseButton { button: 0, down: true }),
             (Some(9), Msg::Wheel { delta: -2, horizontal: false }),
+        ]);
+    }
+
+    #[test]
+    fn coalescer_merges_only_adjacent_magnify_changed_events() {
+        use rc_proto::proto::{MAGNIFY_BEGAN, MAGNIFY_CHANGED, MAGNIFY_ENDED};
+        let mut batch = vec![
+            StampedMsg { msg: Msg::Magnify { phase: MAGNIFY_BEGAN, delta: 0 }, tick_ms: Some(1) },
+            StampedMsg { msg: Msg::Magnify { phase: MAGNIFY_CHANGED, delta: 120 }, tick_ms: Some(2) },
+            StampedMsg { msg: Msg::Magnify { phase: MAGNIFY_CHANGED, delta: -30 }, tick_ms: Some(3) },
+            StampedMsg { msg: Msg::Magnify { phase: MAGNIFY_ENDED, delta: 0 }, tick_ms: Some(4) },
+        ];
+        InputCoalescer(WheelPolicy::SameDirectionChecked).compact(&mut batch);
+        let got: Vec<_> = batch.into_iter().map(|s| (s.tick_ms, s.msg)).collect();
+        assert_eq!(got, vec![
+            (Some(1), Msg::Magnify { phase: MAGNIFY_BEGAN, delta: 0 }),
+            (Some(3), Msg::Magnify { phase: MAGNIFY_CHANGED, delta: 90 }),
+            (Some(4), Msg::Magnify { phase: MAGNIFY_ENDED, delta: 0 }),
         ]);
     }
 

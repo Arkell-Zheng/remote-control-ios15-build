@@ -3014,6 +3014,21 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                     }
                 }
             }
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                if !v.game_mouse && v.pointer_in_chrome() {
+                    return;
+                }
+                if captured() && delta.is_finite() {
+                    let phase = match phase {
+                        TouchPhase::Started => crate::proto::MAGNIFY_BEGAN,
+                        TouchPhase::Moved => crate::proto::MAGNIFY_CHANGED,
+                        TouchPhase::Ended => crate::proto::MAGNIFY_ENDED,
+                        TouchPhase::Cancelled => crate::proto::MAGNIFY_CANCELLED,
+                    };
+                    let d = (delta * 10_000.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                    send_input(Msg::Magnify { phase, delta: d });
+                }
+            }
             WindowEvent::KeyboardInput { event: ref key_ev, is_synthetic: false, .. } => {
                 let down = key_ev.state == ElementState::Pressed;
                 let local_focus = v.ctx.egui_wants_keyboard_input();

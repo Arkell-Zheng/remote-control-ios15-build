@@ -137,6 +137,8 @@ pub(super) struct Controls<'a> {
     root: u32,
     held: BTreeSet<(u8, u8)>,
     wheel: [f64; 2],
+    magnify_rem: f64,
+    magnify_ctrl: Option<u8>,
     buttons: usize,
     locks: XkbLockMap,
 }
@@ -147,7 +149,7 @@ impl<'a> Controls<'a> {
         ensure!(conn.xkb_use_extension(1, 0)?.reply()?.supported, "XKB 1.0 required");
         let buttons = conn.get_pointer_mapping()?.reply()?.map.len();
         let locks = XkbLockMap::probe(conn).unwrap_or_default();
-        Ok(Self { conn, root, held: BTreeSet::new(), wheel: [0.0; 2], buttons, locks })
+        Ok(Self { conn, root, held: BTreeSet::new(), wheel: [0.0; 2], magnify_rem: 0.0, magnify_ctrl: None, buttons, locks })
     }
 
     pub fn lock_keys_supported(&self) -> u8 {
@@ -177,6 +179,8 @@ impl<'a> Controls<'a> {
             result = result.and(self.press(kind, code, false));
         }
         self.wheel = [0.0; 2];
+        self.magnify_rem = 0.0;
+        self.magnify_ctrl = None;
         result
     }
 
@@ -240,6 +244,9 @@ impl<'a> Controls<'a> {
                         .filter(|k| (setup.min_keycode..=setup.max_keycode).contains(k)) else {
                         return Ok(Delivery::Rejected("Unsupported physical key on this X11 display."));
                     };
+                    if self.magnify_ctrl == Some(keycode) {
+                        self.magnify_ctrl = None;
+                    }
                     self.press(KEY, keycode, down)?;
                 }
                 Event::Button { code, down } => {
@@ -271,6 +278,44 @@ impl<'a> Controls<'a> {
                             self.press(BUTTON, button, true)?;
                             self.press(BUTTON, button, false)?;
                             self.wheel[axis] -= dir;
+                        }
+                    }
+                }
+                Event::Magnify { phase, delta } => {
+                    use crate::proto::{MAGNIFY_BEGAN, MAGNIFY_CANCELLED, MAGNIFY_ENDED};
+                    if phase == MAGNIFY_BEGAN {
+                        self.magnify_rem = 0.0;
+                    }
+                    if delta != 0 {
+                        if 5 > self.buttons {
+                            return Ok(Delivery::Rejected("Wheel axis unavailable on this X11 display."));
+                        }
+                        self.magnify_rem += f64::from(delta) / 1000.0;
+                        while self.magnify_rem.abs() >= 1.0 {
+                            allowed()?;
+                            if self.magnify_ctrl.is_none() {
+                                let setup = self.conn.setup();
+                                let lctrl = 37u8; // KEY_LEFTCTRL (29) + 8
+                                let rctrl = 105u8; // KEY_RIGHTCTRL (97) + 8
+                                if (setup.min_keycode..=setup.max_keycode).contains(&lctrl)
+                                    && !self.held.contains(&(KEY, lctrl))
+                                    && !self.held.contains(&(KEY, rctrl))
+                                {
+                                    self.press(KEY, lctrl, true)?;
+                                    self.magnify_ctrl = Some(lctrl);
+                                }
+                            }
+                            let dir = self.magnify_rem.signum();
+                            let button = if dir > 0.0 { 4 } else { 5 };
+                            self.press(BUTTON, button, true)?;
+                            self.press(BUTTON, button, false)?;
+                            self.magnify_rem -= dir;
+                        }
+                    }
+                    if matches!(phase, MAGNIFY_ENDED | MAGNIFY_CANCELLED) {
+                        self.magnify_rem = 0.0;
+                        if let Some(kc) = self.magnify_ctrl.take() {
+                            self.press(KEY, kc, false)?;
                         }
                     }
                 }

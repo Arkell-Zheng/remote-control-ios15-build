@@ -276,6 +276,8 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             wheel: [0.; 2],
+            magnify_rem: 0.0,
+            magnify_ctrl: false,
             last_inject_ms,
             origin,
         };
@@ -311,6 +313,8 @@ struct Controller<'a> {
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     wheel: [f64; 2],
+    magnify_rem: f64,
+    magnify_ctrl: bool,
     last_inject_ms: Arc<std::sync::atomic::AtomicU64>,
     origin: std::time::Instant,
 }
@@ -369,6 +373,9 @@ impl Controller<'_> {
     async fn dispatch(&mut self, event: Event, area: Option<capture::Area>) {
         match event {
             Event::Key { code, down } => {
+                if code == 29 {
+                    self.magnify_ctrl = false;
+                }
                 if self.send_key(code, down).await {
                     if down { self.keys.insert(code); } else { self.keys.remove(&code); }
                 }
@@ -442,6 +449,56 @@ impl Controller<'_> {
                     }
                 }
             },
+            Event::Magnify { phase, delta } => {
+                use crate::proto::{MAGNIFY_BEGAN, MAGNIFY_CANCELLED, MAGNIFY_ENDED};
+                const KEY_LEFTCTRL: u32 = 29;
+                const KEY_RIGHTCTRL: u32 = 97;
+
+                if phase == MAGNIFY_BEGAN {
+                    self.magnify_rem = 0.0;
+                }
+                if delta != 0 {
+                    self.magnify_rem += f64::from(delta) * 0.12;
+                    let emit = match &self.backend {
+                        Backend::Eis(_) => self.magnify_rem.trunc() as i32 != 0,
+                        Backend::Dbus { .. } => (self.magnify_rem / 120.0).trunc() as i32 != 0,
+                    };
+                    if emit {
+                        if !self.magnify_ctrl
+                            && !self.keys.contains(&KEY_LEFTCTRL)
+                            && !self.keys.contains(&KEY_RIGHTCTRL)
+                            && self.send_key(KEY_LEFTCTRL, true).await
+                        {
+                            self.magnify_ctrl = true;
+                        }
+                        match &mut self.backend {
+                            Backend::Eis(client) => {
+                                let dy = self.magnify_rem.trunc() as i32;
+                                if dy != 0 {
+                                    client.scroll_discrete(0, -dy);
+                                    self.magnify_rem -= f64::from(dy);
+                                }
+                            }
+                            Backend::Dbus { desktop, session, .. } => {
+                                let steps = (self.magnify_rem / 120.0).trunc() as i32;
+                                if steps != 0 {
+                                    if let Err(e) = desktop.notify_pointer_axis_discrete(session, Axis::Vertical, -steps, Default::default()).await {
+                                        crate::log!("Portal magnify axis error: {e}");
+                                    }
+                                    self.magnify_rem -= f64::from(steps) * 120.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches!(phase, MAGNIFY_ENDED | MAGNIFY_CANCELLED) {
+                    self.magnify_rem = 0.0;
+                    if self.magnify_ctrl {
+                        self.magnify_ctrl = false;
+                        let _ = self.send_key(KEY_LEFTCTRL, false).await;
+                    }
+                }
+            }
             Event::ReleaseAll => self.release_all().await,
         }
     }
@@ -474,6 +531,11 @@ impl Controller<'_> {
 
     async fn release_all(&mut self) {
         self.wheel = [0.; 2];
+        self.magnify_rem = 0.0;
+        if self.magnify_ctrl {
+            self.magnify_ctrl = false;
+            let _ = self.send_key(29, false).await;
+        }
         for code in std::mem::take(&mut self.keys) {
             let _ = self.send_key(code, false).await;
         }

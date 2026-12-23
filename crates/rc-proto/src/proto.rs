@@ -715,6 +715,12 @@ pub struct WindowDesc {
     pub rh: u16,
 }
 
+/// Pinch-to-zoom gesture phase carried by `Msg::Magnify`.
+pub const MAGNIFY_BEGAN: u8 = 0;
+pub const MAGNIFY_CHANGED: u8 = 1;
+pub const MAGNIFY_ENDED: u8 = 2;
+pub const MAGNIFY_CANCELLED: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     /// Viewer -> host, first message. caps: CAN_HEVC. `proof`: an `rcd1`
@@ -743,6 +749,8 @@ pub enum Msg {
     ImeProbe { seq: u32, x: u16, y: u16 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
+    /// Trackpad pinch-to-zoom gesture: `phase` (`MAGNIFY_*`), `delta` in 1/10000 magnification units.
+    Magnify { phase: u8, delta: i16 },
     /// Set-1 scan code; 0xE0xx for extended keys.
     Key { scan: u16, down: bool },
     /// Host -> capable viewer, after accepting interactive input on this connection.
@@ -1184,6 +1192,7 @@ impl Msg {
             Msg::MouseMove { .. } => 2,
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
+            Msg::Magnify { .. } => 49,
             Msg::Key { .. } => 5,
             Msg::LockKeysReady { .. } => 46,
             Msg::LockKeys { .. } => 47,
@@ -1267,7 +1276,7 @@ impl Msg {
         let reserve = match self {
             Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } | Msg::ImeTapUp { .. } => 9,
             Msg::ImeTarget { .. } | Msg::ImeProbe { .. } => 13,
-            Msg::Key { .. } | Msg::Wheel { .. } => 8,
+            Msg::Key { .. } | Msg::Wheel { .. } | Msg::Magnify { .. } => 8,
             Msg::MouseButton { .. } => 7,
             Msg::Pen { .. } => 15,
             Msg::GamepadState(_) => 20,
@@ -1317,6 +1326,9 @@ impl Msg {
             }
             Msg::Wheel { delta, horizontal } => {
                 w.u16(*delta as u16).u8(*horizontal as u8);
+            }
+            Msg::Magnify { phase, delta } => {
+                w.u8(*phase).u16(*delta as u16);
             }
             Msg::Key { scan, down } => {
                 w.u16(*scan).u8(*down as u8);
@@ -1588,6 +1600,11 @@ impl Msg {
             2 => Msg::MouseMove { x: r.u16()?, y: r.u16()? },
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
+            49 => {
+                let (phase, delta) = (r.u8()?, r.u16()? as i16);
+                if phase > MAGNIFY_CANCELLED { bail!("invalid magnify phase"); }
+                Msg::Magnify { phase, delta }
+            }
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
             48 => {
                 let n = usize::from(r.u8()?);
@@ -2024,6 +2041,9 @@ mod tests {
             Msg::MouseMove { x: 1, y: 65535 },
             Msg::MouseButton { button: 2, down: true },
             Msg::Wheel { delta: -120, horizontal: false },
+            Msg::Magnify { phase: MAGNIFY_BEGAN, delta: 0 },
+            Msg::Magnify { phase: MAGNIFY_CHANGED, delta: -250 },
+            Msg::Magnify { phase: MAGNIFY_ENDED, delta: 0 },
             Msg::Key { scan: 0xE01D, down: false },
             Msg::LockKeysReady { supported: 1 },
             Msg::LockKeys { valid: 2, mask: 0 },

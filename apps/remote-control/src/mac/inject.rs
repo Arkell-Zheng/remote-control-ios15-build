@@ -45,6 +45,12 @@ const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_MOUSE_EVENT_PRESSURE: u32 = 2;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+const K_CG_EVENT_GESTURE: i64 = 29;
+const K_CG_EVENT_FIELD_TYPE: u32 = 55;
+const K_CG_EVENT_FIELD_HID_TYPE: u32 = 110;
+const K_CG_EVENT_FIELD_MAGNIFICATION: u32 = 113;
+const K_CG_EVENT_FIELD_GESTURE_PHASE: u32 = 132;
+const K_IOHID_EVENT_TYPE_ZOOM: i64 = 8;
 
 const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 const FLAG_SHIFT: u64 = 0x0002_0000;
@@ -77,6 +83,7 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
+    fn CGEventSetLocation(e: CGEventRef, pos: CGPoint);
     fn CGEventPost(tap: u32, e: CGEventRef);
     fn CGCursorIsVisible() -> u32;
 }
@@ -422,6 +429,7 @@ pub struct Injector {
     /// When a modifier last went down or up (`MOD_SETTLE`).
     mod_changed: Option<Instant>,
     wheel_axes: [WheelAxis; 2],
+    magnify_active: bool,
 }
 
 unsafe impl Send for Injector {}
@@ -450,6 +458,7 @@ impl Injector {
             pen_down: false,
             mod_changed: None,
             wheel_axes: Default::default(),
+            magnify_active: false,
         }
     }
 
@@ -636,6 +645,33 @@ impl Injector {
         post(e);
     }
 
+    /// Native macOS trackpad pinch-to-zoom gesture (`NSEventTypeMagnify`).
+    pub fn magnify(&mut self, phase: u8, delta: i16) {
+        use crate::proto::{MAGNIFY_BEGAN, MAGNIFY_CANCELLED, MAGNIFY_CHANGED, MAGNIFY_ENDED};
+        let cg_phase = match phase {
+            MAGNIFY_BEGAN => 1,
+            MAGNIFY_CHANGED => 2,
+            MAGNIFY_ENDED => 4,
+            MAGNIFY_CANCELLED => 8,
+            _ => return,
+        };
+        let e = unsafe { CGEventCreate(self.src) };
+        if e.is_null() {
+            return;
+        }
+        let (x, y) = cursor_location();
+        unsafe {
+            CGEventSetLocation(e, CGPoint { x, y });
+            CGEventSetIntegerValueField(e, K_CG_EVENT_FIELD_TYPE, K_CG_EVENT_GESTURE);
+            CGEventSetIntegerValueField(e, K_CG_EVENT_FIELD_HID_TYPE, K_IOHID_EVENT_TYPE_ZOOM);
+            CGEventSetIntegerValueField(e, K_CG_EVENT_FIELD_GESTURE_PHASE, cg_phase);
+            CGEventSetDoubleValueField(e, K_CG_EVENT_FIELD_MAGNIFICATION, f64::from(delta) / 10_000.0);
+            CGEventSetFlags(e, self.flags());
+        }
+        post(e);
+        self.magnify_active = matches!(phase, MAGNIFY_BEGAN | MAGNIFY_CHANGED);
+    }
+
     pub fn key(&mut self, scan: u16, down: bool) {
         let Some(mac) = scan_to_mac(scan) else {
             log!("input: no Mac key for scan code 0x{scan:04x}");
@@ -707,6 +743,9 @@ impl Injector {
     }
 
     pub fn release_all(&mut self, _reason: &str) {
+        if self.magnify_active {
+            self.magnify(crate::proto::MAGNIFY_CANCELLED, 0);
+        }
         for k in std::mem::take(&mut self.keys).into_iter().rev() {
             let e = unsafe { CGEventCreateKeyboardEvent(self.src, k, false) };
             post(e);

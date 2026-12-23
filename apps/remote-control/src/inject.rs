@@ -120,6 +120,8 @@ pub struct Injector {
     touch_heartbeat_at: Option<Instant>,
     pen_down: bool,
     pen_last_pos: (i32, i32),
+    magnify_rem: f64,
+    magnify_ctrl: bool,
     /// Cached foreground window eligibility and screen client rect for unclipped relative mouse.
     fg_anchor_cache: Option<FgAnchorCache>,
 }
@@ -399,6 +401,8 @@ impl Injector {
             pen_down: false,
             pen_last_pos: (0, 0),
             fg_anchor_cache: None,
+            magnify_rem: 0.0,
+            magnify_ctrl: false,
         }
     }
 
@@ -887,7 +891,43 @@ impl Injector {
         send(&[mouse(0, 0, delta as i32, flags)]);
     }
 
+    /// Maps trackpad pinch-to-zoom onto Windows' precision-touchpad convention:
+    /// hold synthetic Left Ctrl across the active pinch and emit fine `WM_MOUSEWHEEL` deltas.
+    pub fn magnify(&mut self, phase: u8, delta: i16) {
+        use crate::proto::{MAGNIFY_BEGAN, MAGNIFY_CANCELLED, MAGNIFY_ENDED};
+        const SCAN_LCTRL: u16 = 0x1D;
+        const SCAN_RCTRL: u16 = 0xE01D;
+
+        if phase == MAGNIFY_BEGAN {
+            self.magnify_rem = 0.0;
+        }
+        if delta != 0 {
+            self.magnify_rem += f64::from(delta) * 0.12;
+            let wheel_delta = self.magnify_rem.trunc().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            if wheel_delta != 0 {
+                self.magnify_rem -= f64::from(wheel_delta);
+                let mut inputs = Vec::with_capacity(2);
+                if !self.magnify_ctrl && !self.keys.contains(&SCAN_LCTRL) && !self.keys.contains(&SCAN_RCTRL) {
+                    inputs.push(scan_key_input(SCAN_LCTRL, true, self.extra_info));
+                    self.magnify_ctrl = true;
+                }
+                inputs.push(mouse(0, 0, wheel_delta as i32, MOUSEEVENTF_WHEEL));
+                send(&inputs);
+            }
+        }
+        if matches!(phase, MAGNIFY_ENDED | MAGNIFY_CANCELLED) {
+            self.magnify_rem = 0.0;
+            if self.magnify_ctrl {
+                self.magnify_ctrl = false;
+                send(&[scan_key_input(SCAN_LCTRL, false, self.extra_info)]);
+            }
+        }
+    }
+
     pub fn key(&mut self, scan: u16, down: bool) {
+        if scan == 0x1D {
+            self.magnify_ctrl = false;
+        }
         if down {
             self.keys.insert(scan);
         } else {
@@ -991,6 +1031,11 @@ impl Injector {
             };
             let _ = dev.inject(&[info]);
             self.pen_down = false;
+        }
+        self.magnify_rem = 0.0;
+        if self.magnify_ctrl {
+            self.magnify_ctrl = false;
+            send(&[scan_key_input(0x1D, false, self.extra_info)]);
         }
         for scan in std::mem::take(&mut self.keys) {
             self.key(scan, false);

@@ -1667,6 +1667,7 @@ enum InjectCmd {
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: DisplayRect, delta: i16, horizontal: bool },
+    Magnify { display: DisplayRect, phase: u8, delta: i16 },
     Key { display: DisplayRect, scan: u16, down: bool },
     LockKeys { valid: u8, mask: u8 },
     Text { display: DisplayRect, text: String },
@@ -2379,6 +2380,10 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.wheel(delta, horizontal);
                 }
+                InjectCmd::Magnify { display, phase, delta } => {
+                    inj.set_display(display);
+                    inj.magnify(phase, delta);
+                }
                 InjectCmd::LockKeys { valid, mask } => inj.sync_lock_keys(valid, mask),
                 InjectCmd::Key { display, scan, down } => {
                     inj.set_display(display);
@@ -2605,6 +2610,12 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = send_input(InjectCmd::Wheel { display, delta, horizontal });
+                }
+            }
+            Msg::Magnify { phase, delta } => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
+                    let _ = send_input(InjectCmd::Magnify { display, phase, delta });
                 }
             }
             Msg::LockKeys { valid, mask } if valid & lock_keys != 0 => {
