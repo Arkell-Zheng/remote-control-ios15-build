@@ -234,16 +234,11 @@ final class AppModel: ObservableObject {
     static let rdpHintCode = 4
     static let elevatedHintCode = 6
     static let maxVirtualDisplays = 4
-    static func isBlockingHint(_ code: Int) -> Bool { code != 0 && code != Self.elevatedHintCode }
-    @Published var lockOverlayDismissed = false
-    var hasBlockingHint: Bool {
-        if hintCode == Self.lockedHintCode && lockOverlayDismissed { return false }
-        return Self.isBlockingHint(hintCode)
+    static func isBlockingHint(_ code: Int, hasFirstFrame: Bool) -> Bool {
+        FirstFrameDeadline.isBlockingHint(code, hasFirstFrame: hasFirstFrame)
     }
-
-    func dismissLockOverlay() {
-        guard hintCode == Self.lockedHintCode else { return }
-        lockOverlayDismissed = true
+    var hasBlockingHint: Bool {
+        Self.isBlockingHint(hintCode, hasFirstFrame: hasFirstFrame)
     }
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
@@ -316,7 +311,9 @@ final class AppModel: ObservableObject {
             guard let self, self.sessionIsAlive, !self.hasNoDisplay,
                   !(self.hasReportedMonitors && self.monitors.isEmpty) else { return }
             if self.monitorSwitch.isPending {
-                guard self.monitorSwitch.awaitsFreshPicture, !self.hasBlockingHint, self.backgroundSince == nil else { return }
+                guard self.monitorSwitch.awaitsFreshPicture,
+                      !self.hasBlockingHint || self.hintCode == Self.lockedHintCode,
+                      self.backgroundSince == nil else { return }
                 guard self.bridge.confirmInitialDisplay(sessionToken: self.sessionGeneration) else {
                     self.failMonitorSwitch("The selected display could no longer be confirmed.")
                     return
@@ -1853,7 +1850,6 @@ final class AppModel: ObservableObject {
         unlockPolicy.reset()
         remoteLocked = false
         remoteCanUnlock = false
-        lockOverlayDismissed = false
         remoteRelativeMouse = false
         autoImePolicy.reset()
     }
@@ -2125,14 +2121,13 @@ final class AppModel: ObservableObject {
             awaitNewPicture(redialing: true)
             hintCode = 0
             hintMessage = ""
-            lockOverlayDismissed = false
             if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
             autoDisplayPromptHandled = false
         }
         phase = p
         if p == .connected && previous == .paused && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             awaitNewPicture()
-        } else if p == .connected && previous == .connecting && !hasFirstFrame && !hasBlockingHint && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+        } else if p == .connected && previous == .connecting && !hasFirstFrame && (!hasBlockingHint || hintCode == Self.lockedHintCode) && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             bridge.video.noteStreamInfo()
         }
         if monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus && p != previous {
@@ -2195,7 +2190,7 @@ final class AppModel: ObservableObject {
 
     func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
         guard sessionIsAlive else { return }
-        if !hasFirstFrame && !hasBlockingHint && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+        if !hasFirstFrame && (!hasBlockingHint || hintCode == Self.lockedHintCode) && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             bridge.video.noteStreamInfo()
         }
         self.encoder = encoder
@@ -2405,7 +2400,7 @@ final class AppModel: ObservableObject {
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
         let wasBlocking = hasBlockingHint
-        let isBlocking = Self.isBlockingHint(code)
+        let isBlocking = Self.isBlockingHint(code, hasFirstFrame: hasFirstFrame)
         if isBlocking { pictureInPicture.cancel() }
         let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
         let recoveredFromHint = wasBlocking && !isBlocking
@@ -2420,9 +2415,6 @@ final class AppModel: ObservableObject {
                 failMonitorSwitch("The selected display is no longer available.")
                 return
             }
-        }
-        if code != Self.lockedHintCode || hintCode != Self.lockedHintCode {
-            lockOverlayDismissed = false
         }
         if lostDisplay || recoveredFromHint { awaitNewPicture() }
         hintCode = code
@@ -2520,7 +2512,6 @@ final class AppModel: ObservableObject {
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
         if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
-        if !unlockPolicy.remoteLocked { lockOverlayDismissed = false }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
             let secret = cred.secret

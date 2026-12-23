@@ -75,6 +75,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.HeadsetMic
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Public
@@ -150,7 +151,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.rc.android.model.HINT_ELEVATED
+import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.isBlockingHint
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
@@ -1662,8 +1665,12 @@ private fun HubLiveDesktop(
                 }
             }
 
-            if (state.hintCode == HINT_ELEVATED && isLive && state.hasFirstFrame && state.hintMessage.isNotBlank()) {
-                Box(
+            if (isLive && state.hasFirstFrame &&
+                (state.hintCode == HINT_LOCKED || (state.hintCode == HINT_ELEVATED && state.hintMessage.isNotBlank()))
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -1672,20 +1679,39 @@ private fun HubLiveDesktop(
                         .border(0.75.dp, Color(0x80FFC865), RoundedCornerShape(999.dp))
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
-                    Text(
-                        text = state.hintMessage,
-                        color = Color(0xFFFFD480),
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (state.hintCode == HINT_LOCKED) {
+                        val en = state.appLanguage == com.rc.android.model.AppLanguage.En
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = Color(0xFFFFD480),
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = if (en) "Locked or screensaver" else "已锁屏或正在屏保",
+                            color = Color(0xFFFFD480),
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Text(
+                            text = state.hintMessage,
+                            color = Color(0xFFFFD480),
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
             // Theme-aware frosted overlay (`.tv-over` in android.html: light bright frost / dark obsidian frost)
-            val showBlockingHint = state.hintCode != 0 && state.hintCode != HINT_ELEVATED
+            val showBlockingHint = isBlockingHint(state.hintCode, state.hasFirstFrame)
             val showOverlay = !isLive || !state.hasFirstFrame || showBlockingHint
             val showNoDisplay = showHubNoDisplay(state.sessionPhase, state.hintCode)
             val darkOverlay = c.isDark || showNoDisplay // Both no-display panels draw white text.

@@ -425,32 +425,40 @@ struct HubDesktopTile: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if isLive && model.hasFirstFrame && !showOverlay
-                && model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty
+            if isLive && model.hasFirstFrame && !showOverlay,
+               model.hintCode == AppModel.lockedHintCode
+                || (model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty)
             {
-                Text(model.hintMessage)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
-                            )
-                    )
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
+                Group {
+                    if model.hintCode == AppModel.lockedHintCode {
+                        Label(model.tr("已锁屏或正在屏保", "Locked or screensaver"), systemImage: "lock.fill")
+                            .lineLimit(1)
+                    } else {
+                        Text(model.hintMessage)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                    }
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
+                        )
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }
         .animation(Theme.Motion.fade, value: showOverlay)
-        .animation(Theme.Motion.fade, value: model.hintCode == AppModel.elevatedHintCode)
+        .animation(Theme.Motion.fade, value: model.hintCode)
     }
 
     private var isLive: Bool { model.phase == .connected && !model.hasNoDisplay }

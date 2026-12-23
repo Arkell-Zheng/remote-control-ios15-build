@@ -9,12 +9,25 @@ final class SessionParityTests: XCTestCase {
                                          switching: switching, background: background, noDisplay: noDisplay)
         }
         XCTAssertTrue(armed())
+        XCTAssertTrue(armed(hint: FirstFrameDeadline.elevatedHintCode))
         XCTAssertFalse(armed(connected: false))
         XCTAssertFalse(armed(picture: true))
         XCTAssertFalse(armed(hint: 2))
+        XCTAssertFalse(armed(hint: FirstFrameDeadline.lockedHintCode))
         XCTAssertFalse(armed(switching: true))
         XCTAssertFalse(armed(background: true))
         XCTAssertFalse(armed(noDisplay: true))
+    }
+
+    func testLockedHintBlocksOnlyBeforeFirstFrame() {
+        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(0, hasFirstFrame: false))
+        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(0, hasFirstFrame: true))
+        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.elevatedHintCode, hasFirstFrame: false))
+        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.elevatedHintCode, hasFirstFrame: true))
+        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.lockedHintCode, hasFirstFrame: false))
+        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.lockedHintCode, hasFirstFrame: true))
+        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(2, hasFirstFrame: false))
+        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(2, hasFirstFrame: true))
     }
 
     func testFirstFrameDeadlineAllowsOnlyOneAutomaticRetryPerWait() {

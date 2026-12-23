@@ -236,6 +236,27 @@ pub fn try_unlock(peer_id: &str, secret: String, auto: bool, allowed: bool) -> (
     (false, UNLOCK_STILL_LOCKED)
 }
 
+/// Wakes a sleeping display and sends a harmless Shift tap to dismiss a passwordless
+/// screensaver (or screensaver within lock grace period). Returns `true` if the session
+/// transitions to `LockState::Unlocked` within ~500ms; real password locks stay `Locked`.
+pub fn dismiss_passwordless_screensaver() -> bool {
+    if crate::desktop::lock_state() != crate::desktop::LockState::Locked
+        || !crate::macsys::can_post_events()
+    {
+        return false;
+    }
+    crate::power::wake_display_now(Duration::from_secs(5));
+    macos_hid::tap_shift();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if crate::desktop::lock_state() == crate::desktop::LockState::Unlocked {
+            return true;
+        }
+    }
+    false
+}
+
 mod macos_hid {
     use super::FLAG_COMMAND;
     use std::{
@@ -255,6 +276,7 @@ mod macos_hid {
     const KEY_RETURN: u16 = 0x24;
     const KEY_DELETE: u16 = 0x33;
     const KEY_SHIFT: u16 = 0x38;
+    const FLAG_SHIFT: u64 = 0x0002_0000;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -299,7 +321,7 @@ mod macos_hid {
         }
     }
 
-    pub(super) fn type_unlock_sequence(password: &str) {
+    fn new_source() -> SourceGuard {
         let src = SourceGuard(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) });
         if !src.0.is_null() {
             unsafe {
@@ -307,10 +329,33 @@ mod macos_hid {
                 CGEventSourceSetUserData(src.0, crate::privacy::INJECTED_MARK);
             }
         }
+        src
+    }
+
+    fn tap_shift_with(src: CGEventSourceRef) {
+        for (down, flags) in [(true, FLAG_SHIFT), (false, 0)] {
+            unsafe {
+                let e = CGEventCreateKeyboardEvent(src, KEY_SHIFT, down);
+                if !e.is_null() {
+                    CGEventSetFlags(e, flags);
+                    CGEventPost(K_CG_HID_EVENT_TAP, e);
+                    CFRelease(e);
+                }
+            }
+        }
+    }
+
+    pub(super) fn tap_shift() {
+        let src = new_source();
+        tap_shift_with(src.0);
+    }
+
+    pub(super) fn type_unlock_sequence(password: &str) {
+        let src = new_source();
 
         // Wake screensaver or focus password field with a harmless modifier tap.
         // Avoid Escape: it can re-sleep the display on an empty password field.
-        tap_key(src.0, KEY_SHIFT, 0);
+        tap_shift_with(src.0);
         std::thread::sleep(Duration::from_millis(150));
 
         // If the host was only in a passwordless screensaver, the wake key already

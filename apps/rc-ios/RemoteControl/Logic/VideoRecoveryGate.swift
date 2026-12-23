@@ -52,12 +52,21 @@ struct VideoRecoveryGate {
 
 /// One automatic reconnect per uninterrupted wait for a picture, not per transport token.
 struct FirstFrameDeadline {
+    static let lockedHintCode = 3
     static let elevatedHintCode = 6
     private var retried = false
 
+    static func isBlockingHint(_ code: Int, hasFirstFrame: Bool) -> Bool {
+        switch code {
+        case 0, Self.elevatedHintCode: return false
+        case Self.lockedHintCode: return !hasFirstFrame
+        default: return true
+        }
+    }
+
     static func shouldArm(connected: Bool, hasFirstFrame: Bool, hintCode: Int,
                           switching: Bool, background: Bool, noDisplay: Bool) -> Bool {
-        let blockingHint = hintCode != 0 && hintCode != Self.elevatedHintCode
+        let blockingHint = Self.isBlockingHint(hintCode, hasFirstFrame: hasFirstFrame)
         return connected && !hasFirstFrame && !blockingHint && !switching && !background && !noDisplay
     }
 
