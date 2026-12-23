@@ -539,6 +539,32 @@ class VirtualKbmStoreTest {
         reject(INVALID_SCHEMA, share().replace("\"v\":2", "\"v\":2,\"riskNoticeAcknowledged\":true"))
     }
 
+    @Test fun perDeviceOpenPersistsIndependentlyAndRequiresRiskNotice() {
+        val prefs = FakeSharedPreferences()
+        val store = VirtualKbmStore.forTest(prefs)
+
+        // Setting open before risk notice is acknowledged must not auto-open.
+        store.setDeviceOpen("dev-a", true)
+        assertFalse(store.isDeviceOpen("dev-a"))
+
+        store.acknowledgeRiskNotice()
+        assertTrue(store.isDeviceOpen("dev-a"))
+        assertTrue(store.isDeviceOpen("  dev-a  "))
+        assertFalse(store.isDeviceOpen("dev-b"))
+        assertFalse(store.isDeviceOpen("   "))
+
+        store.setDeviceOpen("   ", true)
+        assertFalse(store.isDeviceOpen("   "))
+
+        val reloaded = VirtualKbmStore.forTest(prefs)
+        assertTrue(reloaded.isDeviceOpen("dev-a"))
+        assertFalse(reloaded.isDeviceOpen("dev-b"))
+
+        reloaded.setDeviceOpen("dev-a", false)
+        assertFalse(reloaded.isDeviceOpen("dev-a"))
+        assertFalse(VirtualKbmStore.forTest(prefs).isDeviceOpen("dev-a"))
+    }
+
     @Test fun hapticTemplatesCodecRoundTripDefaultsAndLegacyCompat() {
         val builtins = VirtualKbmTemplates.builtinProfiles().associateBy { it.id }
         for (portrait in listOf(false, true)) {

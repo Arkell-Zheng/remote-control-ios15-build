@@ -3,6 +3,7 @@ package com.rc.android.state
 import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
+import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -91,5 +92,72 @@ class UserPrefsMemoryTest {
     fun deviceQualityPrefixIsStableAndTrimmed() {
         assertEquals("dev_abc123_", deviceQualityPrefix("abc123"))
         assertEquals("dev_abc123_", deviceQualityPrefix("  abc123  "))
+    }
+
+    @Test
+    fun sessionVirtualKbmAutoRestoresPerDeviceOnConnect() {
+        assertTrue(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connecting,
+                nextPhase = SessionPhase.Connected,
+                prevOpen = false,
+                gamepadOpen = false,
+                rememberedOpen = true,
+            ),
+        )
+        assertFalse(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connecting,
+                nextPhase = SessionPhase.Connected,
+                prevOpen = false,
+                gamepadOpen = false,
+                rememberedOpen = false,
+            ),
+        )
+        assertFalse(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connected,
+                nextPhase = SessionPhase.Disconnected,
+                prevOpen = true,
+                gamepadOpen = false,
+                rememberedOpen = true,
+            ),
+        )
+        assertTrue(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connected,
+                nextPhase = SessionPhase.Paused,
+                prevOpen = true,
+                gamepadOpen = false,
+                rememberedOpen = true,
+            ),
+        )
+        assertFalse(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Paused,
+                nextPhase = SessionPhase.Connected,
+                prevOpen = false,
+                gamepadOpen = false,
+                rememberedOpen = true,
+            ),
+        )
+        assertFalse(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connected,
+                nextPhase = SessionPhase.Connected,
+                prevOpen = false,
+                gamepadOpen = false,
+                rememberedOpen = true,
+            ),
+        )
+        assertFalse(
+            resolveSessionVirtualKbmOpen(
+                prevPhase = SessionPhase.Connecting,
+                nextPhase = SessionPhase.Connected,
+                prevOpen = false,
+                gamepadOpen = true,
+                rememberedOpen = true,
+            ),
+        )
     }
 }

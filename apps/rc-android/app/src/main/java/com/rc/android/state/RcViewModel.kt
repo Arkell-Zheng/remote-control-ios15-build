@@ -323,6 +323,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     val virtualKbmPillPositions: StateFlow<KbmPillPositions> = _virtualKbmPillPositions.asStateFlow()
     private val _deletedKbmProfileName = MutableStateFlow<String?>(null)
     val deletedKbmProfileName: StateFlow<String?> = _deletedKbmProfileName.asStateFlow()
+    @Volatile
     private var kbmStore: VirtualKbmStore? = null
     @Volatile
     private var kbmReleaseHook: ((Boolean) -> Unit)? = null
@@ -1247,6 +1248,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun forgetDevice(idHex: String) {
+        kbmStore?.setDeviceOpen(idHex, false)
         ioExecutor.execute { RcNative.nativeForgetDevice(idHex) }
     }
 
@@ -2134,6 +2136,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (open && _ui.value.virtualKbmOpen) {
             releaseVirtualKbm(true)
+            persistVirtualKbmOpen(false)
         }
         _ui.update {
             it.copy(
@@ -2165,12 +2168,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(virtualKbmRiskNoticeAcknowledged = true) }
     }
 
+    private fun persistVirtualKbmOpen(open: Boolean) {
+        val devId = _ui.value.activeDevice?.id ?: return
+        requireKbmStore().setDeviceOpen(devId, open)
+    }
+
     fun setVirtualKbmOpen(open: Boolean) {
         if (!open) {
             releaseVirtualKbm(true)
         } else if (_ui.value.virtualGamepadOpen) {
             gamepadController?.setVirtualActive(false)
         }
+        persistVirtualKbmOpen(open)
         _ui.update {
             it.copy(
                 virtualKbmOpen = open,
@@ -2522,7 +2531,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
                     virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
-                    virtualKbmOpen = if (resetGamepad) false else st.virtualKbmOpen,
+                    virtualKbmOpen = resolveSessionVirtualKbmOpen(
+                        prevPhase = st.sessionPhase,
+                        nextPhase = phase,
+                        prevOpen = st.virtualKbmOpen,
+                        gamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
+                        rememberedOpen = st.activeDevice?.id?.let { requireKbmStore().isDeviceOpen(it) } == true,
+                    ),
                     gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                     remoteRelativeMouse = if (phase == SessionPhase.Connected) st.remoteRelativeMouse else false,
@@ -3395,3 +3410,19 @@ internal fun isLanInterfaceName(name: String): Boolean {
 }
 
 internal fun deviceQualityPrefix(deviceId: String): String = "dev_${deviceId.trim()}_"
+
+internal fun resolveSessionVirtualKbmOpen(
+    prevPhase: SessionPhase,
+    nextPhase: SessionPhase,
+    prevOpen: Boolean,
+    gamepadOpen: Boolean,
+    rememberedOpen: Boolean,
+): Boolean = when {
+    nextPhase != SessionPhase.Connected && nextPhase != SessionPhase.Paused -> false
+    nextPhase == SessionPhase.Connected &&
+        prevPhase != SessionPhase.Connected &&
+        prevPhase != SessionPhase.Paused &&
+        !gamepadOpen &&
+        rememberedOpen -> true
+    else -> prevOpen
+}

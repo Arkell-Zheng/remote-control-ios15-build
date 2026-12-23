@@ -6,6 +6,7 @@ import com.rc.android.input.KbmImportErrorCode.*
 import java.util.UUID
 
 private const val KEY_RISK_NOTICE_ACK = "risk_notice_acknowledged"
+private const val KEY_DEVICE_OPEN_PREFIX = "device_open."
 
 private class Invalid(val code: KbmImportErrorCode) : IllegalArgumentException(code.name)
 private fun invalid(code: KbmImportErrorCode = INVALID_SCHEMA): Nothing = throw Invalid(code)
@@ -440,12 +441,28 @@ class VirtualKbmStore private constructor(private val prefs: SharedPreferences?)
         landscape = readPillPos("pill.land"),
         portrait = readPillPos("pill.port"),
     )
+    @Volatile
     var riskNoticeAcknowledged: Boolean = prefs?.getBoolean(KEY_RISK_NOTICE_ACK, false) ?: false
         private set
 
     fun acknowledgeRiskNotice() {
         riskNoticeAcknowledged = true
         prefs?.edit()?.putBoolean(KEY_RISK_NOTICE_ACK, true)?.apply()
+    }
+
+    fun isDeviceOpen(deviceId: String): Boolean {
+        val trimmed = deviceId.trim()
+        if (trimmed.isEmpty() || !riskNoticeAcknowledged) return false
+        return prefs?.getBoolean(KEY_DEVICE_OPEN_PREFIX + trimmed, false) ?: false
+    }
+
+    fun setDeviceOpen(deviceId: String, open: Boolean) {
+        val trimmed = deviceId.trim()
+        if (trimmed.isEmpty()) return
+        val editor = prefs?.edit() ?: return
+        val key = KEY_DEVICE_OPEN_PREFIX + trimmed
+        if (open) editor.putBoolean(key, true) else editor.remove(key)
+        editor.apply()
     }
 
     private data class Deleted(val profile: KbmProfile, val index: Int, val selected: Boolean, val atMs: Long)
