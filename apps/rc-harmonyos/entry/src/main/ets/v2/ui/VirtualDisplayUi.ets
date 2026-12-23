@@ -1,3 +1,5 @@
+import { window } from '@kit.ArkUI';
+import { getActiveWindow } from '../../entryability/EntryAbility';
 import {
   MonitorInfo,
   PhoneDisplaySpec,
@@ -220,6 +222,12 @@ export struct CreateVirtualDisplayOverlay {
   @Local private heightText: string = '1080';
   @Local private selectedHz: number = 60;
   private env: WindowEnvStore = windowEnv;
+  @Local private overlayHeightVp: number = 0;
+  @Local private keyboardHeightVp: number = 0;
+  private keyboardWindow: window.Window | undefined = undefined;
+  private readonly onKeyboardHeight = (heightPx: number): void => {
+    this.keyboardHeightVp = this.getUIContext().px2vp(heightPx);
+  };
 
   aboutToAppear(): void {
     this.syncFromPref();
@@ -237,6 +245,13 @@ export struct CreateVirtualDisplayOverlay {
     this.widthText = String(this.pref.customW);
     this.heightText = String(this.pref.customH);
     this.selectedHz = this.pref.customHz;
+  }
+
+  @Computed
+  get bottomInset(): number {
+    // RESIZE already removed part (or all) of the IME; fullscreen NONE removed none.
+    const removedHeight = this.env.windowHeightVp - this.overlayHeightVp;
+    return Math.max(this.env.safeBottom, this.keyboardHeightVp - Math.max(0, removedHeight));
   }
 
   @Computed
@@ -485,10 +500,26 @@ export struct CreateVirtualDisplayOverlay {
           }
         }
         .width('100%')
-        .padding({ left: 12, right: 12, bottom: this.env.safeBottom + 14 })
+        .padding({ left: 12, right: 12, bottom: this.bottomInset + 14 })
       }
       .width('100%')
       .height('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.overlayHeightVp = Number(area.height);
+      })
+      .onAppear(() => {
+        const win = getActiveWindow();
+        if (win !== undefined) {
+          win.on('keyboardHeightChange', this.onKeyboardHeight);
+          this.keyboardWindow = win;
+          this.onKeyboardHeight(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height);
+        }
+      })
+      .onDisAppear(() => {
+        this.keyboardWindow?.off('keyboardHeightChange', this.onKeyboardHeight);
+        this.keyboardWindow = undefined;
+        this.keyboardHeightVp = 0;
+      })
     }
   }
 }

@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   KBM_DEFAULT_PROFILE_ID,
   KBM_MAX_GYRO_SENSITIVITY,
@@ -383,6 +384,7 @@ export struct ControlCenterKbmPage {
       .scrollBar(BarState.Off)
     }
     .width('100%')
+    .height('100%')
     .padding({
       top: 4,
       bottom: 4,
@@ -475,7 +477,7 @@ export struct ControlCenterKbmProfilesPage {
         this.onSelectProfile(profile.id);
       })
 
-      Row({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         LiquidRowPillButton({
           text: this.kbmStrings.duplicate,
           darkOverlay: true,

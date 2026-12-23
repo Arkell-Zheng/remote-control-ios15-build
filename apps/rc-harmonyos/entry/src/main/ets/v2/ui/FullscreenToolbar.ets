@@ -14,6 +14,7 @@ export enum CapsuleShape {
 }
 
 export enum CapsuleEdge {
+  Free = 'Free',
   Top = 'Top',
   Bottom = 'Bottom',
   Left = 'Left',
@@ -90,7 +91,9 @@ export class CapsuleLayoutStore {
       }
       const shape: CapsuleShape = parts[0] === CapsuleShape.Vertical ? CapsuleShape.Vertical : CapsuleShape.Horizontal;
       let edge: CapsuleEdge = CapsuleEdge.Top;
-      if (parts[1] === CapsuleEdge.Bottom) {
+      if (parts[1] === CapsuleEdge.Free) {
+        edge = CapsuleEdge.Free;
+      } else if (parts[1] === CapsuleEdge.Bottom) {
         edge = CapsuleEdge.Bottom;
       } else if (parts[1] === CapsuleEdge.Left) {
         edge = CapsuleEdge.Left;
@@ -706,8 +709,8 @@ export struct FullscreenToolbar {
       targetX = maxX;
     }
 
+    this.dockedEdge = edge ?? CapsuleEdge.Free;
     if (edge !== null) {
-      this.dockedEdge = edge;
       this.onHaptic();
     }
     try {

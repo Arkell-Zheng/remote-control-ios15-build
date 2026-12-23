@@ -93,6 +93,7 @@ export struct GamepadDriverBanner {
   @Param errorMsg: string = '';
   @Param backdrop: GlassBackdrop | null = null;
   @Event onInstall: () => void = () => {};
+  @Event onDismiss: () => void = () => {};
   @Event onHaptic: () => void = () => {};
   @Event onClaimTouch: (id: number, claimed: boolean) => void = () => {};
 
@@ -156,6 +157,16 @@ export struct GamepadDriverBanner {
                 onHaptic: () => this.onHaptic(),
               })
             }
+
+            Button('✕', { type: ButtonType.Circle })
+              .width(30)
+              .height(30)
+              .padding(0)
+              .fontSize(14)
+              .fontColor(DarkRcPalette.label2)
+              .backgroundColor(DarkRcPalette.bgField)
+              .accessibilityText(this.strings.close)
+              .onClick((): void => this.onDismiss())
           }
           .padding({ left: 14, right: 10, top: 8, bottom: 8 })
           .alignItems(VerticalAlign.Center)
@@ -633,9 +644,6 @@ struct VirtualAbxyCluster {
 export struct VirtualGamepadOverlay {
   @Param layout: VirtualGamepadLayoutConfig = VirtualGamepadLayoutConfig.defaultFor(false);
   @Param editing: boolean = false;
-  @Param driverStatus: number = GDRIVER_UNKNOWN;
-  @Param driverError: string = '';
-  @Param physicalCount: number = 0;
   @Param backdrop: GlassBackdrop | null = null;
   @Event onButton: (mask: number, pressed: boolean) => void = () => {};
   @Event onLeftTrigger: (value: number) => void = () => {};
@@ -644,7 +652,6 @@ export struct VirtualGamepadOverlay {
   @Event onRightStick: (x: number, y: number) => void = () => {};
   @Event onLayoutChange: (next: VirtualGamepadLayoutConfig) => void = () => {};
   @Event onExitEdit: () => void = () => {};
-  @Event onInstallDriver: () => void = () => {};
   @Event onHaptic: (level: HapticLevel) => void = () => {};
   @Event onClaimTouch: (id: number, claimed: boolean) => void = () => {};
 
@@ -881,8 +888,10 @@ export struct VirtualGamepadOverlay {
               return;
             }
             const p = this.layout.placement(id);
-            const nx = clampNum(this.dragStartX + event.offsetX / this.innerW, 0.04, 0.96);
-            const ny = clampNum(this.dragStartY + event.offsetY / this.innerH, 0.06, 0.94);
+            const halfW = Math.min(0.5, Number(event.target.area.width) / (2 * this.innerW));
+            const halfH = Math.min(0.5, Number(event.target.area.height) / (2 * this.innerH));
+            const nx = clampNum(this.dragStartX + event.offsetX / this.innerW, halfW, 1 - halfW);
+            const ny = clampNum(this.dragStartY + event.offsetY / this.innerH, halfH, 1 - halfH);
             this.onLayoutChange(this.layout.withControl(id, p.copy({ x: nx, y: ny })));
           }),
       )
@@ -913,12 +922,13 @@ export struct VirtualGamepadOverlay {
               .fontSize(13)
               .fontWeight(FontWeight.Bold)
               .fontColor(DarkRcPalette.label)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             Text(`${Math.round(this.selectedPlacement.scale * 100)}%`)
               .fontSize(11)
               .fontColor(DarkRcPalette.label2)
-
-            Blank()
 
             LiquidRowPillButton({
               text: `${this.isZh ? '震动' : 'Haptic'}: ${hapticShortLabel(this.strings, this.selectedPlacement.hapticLevel)}`,
@@ -936,8 +946,7 @@ export struct VirtualGamepadOverlay {
               text: this.isZh ? '重置' : 'Reset',
               darkOverlay: true,
               onAction: (): void => {
-                const compact = this.innerW > 0 && this.innerW < 520;
-                this.onLayoutChange(VirtualGamepadLayoutConfig.defaultFor(compact));
+                this.onLayoutChange(VirtualGamepadLayoutConfig.defaultFor(this.innerW < this.innerH));
                 this.onHaptic(HapticLevel.MEDIUM);
               },
             })
@@ -996,18 +1005,6 @@ export struct VirtualGamepadOverlay {
             },
             (id: GamepadControlId): string => id,
           )
-        }
-
-        if (!this.editing) {
-          GamepadDriverBanner({
-            status: this.driverStatus,
-            errorMsg: this.driverError,
-            backdrop: this.backdrop,
-            onInstall: (): void => this.onInstallDriver(),
-            onHaptic: (): void => this.onHaptic(HapticLevel.LIGHT),
-            onClaimTouch: (touchId: number, claimed: boolean): void => this.onClaimTouch(touchId, claimed),
-          })
-            .margin({ top: 8 })
         }
 
         if (this.editing) {

@@ -32,7 +32,7 @@ import { VirtualKbmCodec } from '../input/VirtualKbmStore';
 
 export const KBM_EDITOR_MAX_HISTORY: number = 10;
 const SNAP_THRESHOLD_DP: number = 6;
-const PILL_SNAP_MARGIN_DP: number = 12;
+export const PILL_SNAP_MARGIN_DP: number = 12;
 
 export interface KbmSnap {
   readonly x: number;
@@ -735,11 +735,12 @@ export function resolveKbmPillOffsetPx(
   pillW: number,
   pillH: number,
   margin: number = PILL_SNAP_MARGIN_DP,
+  defaultTopY: number = margin,
 ): [number, number] {
   const maxX = Math.max(margin, viewportW - pillW - margin);
   const maxY = Math.max(margin, viewportH - pillH - margin);
   if (saved === null) {
-    return [maxX, margin];
+    return [maxX, Math.min(maxY, Math.max(margin, defaultTopY))];
   }
   const rawX = saved.x * Math.max(viewportW - pillW, 0);
   const rawY = saved.y * Math.max(viewportH - pillH, 0);

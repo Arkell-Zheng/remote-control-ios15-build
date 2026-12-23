@@ -664,7 +664,7 @@ export struct FullscreenControlCenter {
 
   @Computed
   get popoverMaxHeight(): number {
-    const availH: number = Math.max(300, this.env.windowHeightVp - this.env.safeTop - this.env.safeBottom - 36);
+    const availH: number = Math.max(0, this.env.windowHeightVp - this.env.safeTop - this.env.safeBottom - 36);
     return Math.min(580, availH);
   }
 
@@ -1755,6 +1755,11 @@ export struct FullscreenControlCenter {
             }
           }
             .width(this.popoverWidth)
+            .height(
+              this.page === ControlCenterPage.KeyboardShortcuts || this.page === ControlCenterPage.KeyboardMouse
+                ? this.popoverMaxHeight
+                : undefined,
+            )
             .constraintSize({ maxHeight: this.popoverMaxHeight })
             .padding({ left: 12, right: 12, top: 10, bottom: 10 })
           }

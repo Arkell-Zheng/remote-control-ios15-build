@@ -711,6 +711,7 @@ export struct FloatingGlass {
 @ComponentV2
 export struct LiquidGlassGroup {
   @Param muted: boolean = false;
+  @Param darkOverlay: boolean = false;
   @Param cornerRadius: number = RcRadii.card;
   @BuilderParam content: () => void = this.defaultEmptyBuilder;
 
@@ -722,7 +723,7 @@ export struct LiquidGlassGroup {
 
   @Computed
   get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
+    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
   build() {
@@ -1089,64 +1090,68 @@ export struct LiquidGlassSheetContent {
   }
 
   build() {
-    Column({ space: 12 }) {
-      Row() {
-        Column()
-          .width(36)
-          .height(4.5)
-          .borderRadius(3)
-          .backgroundColor(argbToCssRgba(this.palette.label3, 0.55))
-      }
-      .width('100%')
-      .justifyContent(FlexAlign.Center)
-      .padding({ bottom: 2 })
-
-      Row({ space: 12 }) {
-        Text(this.title)
-          .fontSize(18)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.palette.label)
-          .letterSpacing(-0.2)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph(RcSymbols.CLOSE)
-            .fontSize(14)
-            .fontColor([this.palette.label2])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+    Scroll() {
+      Column({ space: 12 }) {
+        Row() {
+          Column()
+            .width(36)
+            .height(4.5)
+            .borderRadius(3)
+            .backgroundColor(argbToCssRgba(this.palette.label3, 0.55))
         }
-        .width(30)
-        .height(30)
-        .borderRadius(15)
-        .backgroundColor(this.palette.bgField)
-        .accessibilityText(this.closeAccessibilityText)
-        .scale({
-          x: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
-          y: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
-        })
-        .animation(MotionParams.liquidPress(this.closePressed))
-        .onTouch((event: TouchEvent) => {
-          if (event.type === TouchType.Down) {
-            this.closePressed = true;
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-            this.closePressed = false;
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .padding({ bottom: 2 })
+
+        Row({ space: 12 }) {
+          Text(this.title)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette.label)
+            .letterSpacing(-0.2)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph(RcSymbols.CLOSE)
+              .fontSize(14)
+              .fontColor([this.palette.label2])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
-        })
-        .onClick(() => {
-          this.onHaptic();
-          this.onDismiss();
-        })
+          .width(30)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor(this.palette.bgField)
+          .accessibilityText(this.closeAccessibilityText)
+          .scale({
+            x: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
+            y: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
+          })
+          .animation(MotionParams.liquidPress(this.closePressed))
+          .onTouch((event: TouchEvent) => {
+            if (event.type === TouchType.Down) {
+              this.closePressed = true;
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              this.closePressed = false;
+            }
+          })
+          .onClick(() => {
+            this.onHaptic();
+            this.onDismiss();
+          })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        this.content()
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      this.content()
+      .padding(18)
     }
+    .scrollable(ScrollDirection.Vertical)
     .width('100%')
-    .constraintSize({ maxWidth: 500 })
-    .padding(18)
+    .constraintSize({ maxWidth: 500, maxHeight: '100%' })
     .borderRadius(RcRadii.sheet)
     .clip(true)
     .backdropBlur(this.blurRadius)
@@ -1377,6 +1382,7 @@ export struct LiquidRowPillButton {
 @ComponentV2
 export struct LiquidIconTile {
   @Param symbol: Resource = RcSymbols.DISPLAY;
+  @Param darkOverlay: boolean = false;
   @Param tint: string | undefined = undefined;
   @Param containerTint: string | undefined = undefined;
   @Param tileSize: number = 40;
@@ -1386,7 +1392,7 @@ export struct LiquidIconTile {
 
   @Computed
   get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
+    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
   build() {
@@ -1431,6 +1437,7 @@ export struct DeviceFormIcon {
   @Param offline: boolean = false;
   @Param asking: boolean = false;
   @Param remembered: boolean = false;
+  @Param darkOverlay: boolean = false;
 
   @Local private env: WindowEnvStore = windowEnv;
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
@@ -1441,7 +1448,7 @@ export struct DeviceFormIcon {
 
   @Computed
   get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
+    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
   @Computed
@@ -1460,7 +1467,7 @@ export struct DeviceFormIcon {
     return this.palette.label;
   }
 
-  @Monitor('form', 'offline', 'asking', 'remembered', 'env.isDark')
+  @Monitor('form', 'offline', 'asking', 'remembered', 'env.isDark', 'darkOverlay')
   onVisualChange(): void {
     this.drawGlyph();
     this.drawTrustCheck();

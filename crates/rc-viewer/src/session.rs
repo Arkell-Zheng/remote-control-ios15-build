@@ -180,7 +180,6 @@ struct WindowJson<'a> {
 #[derive(Clone)]
 struct SessionViewState {
     quality: Quality,
-    focus_window: Option<u64>,
     watch_windows: u8,
 }
 
@@ -283,7 +282,6 @@ impl ActiveSession {
                 yuv444: false,
                 auto_fps: true,
             },
-            focus_window: None,
             watch_windows: watch_windows.min(WIN_WATCH_FULL),
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -399,10 +397,6 @@ impl ActiveSession {
             let mut st = self.view_state.lock().unwrap();
             match &msg {
                 Msg::Quality(q) => st.quality = q.clone(),
-                Msg::SelectMonitor { .. } => st.focus_window = None,
-                Msg::FocusWindow { hwnd } => {
-                    st.focus_window = Some(*hwnd).filter(|&h| h != 0);
-                }
                 Msg::WatchWindows { mode } => {
                     st.watch_windows = *mode;
                 }
@@ -428,7 +422,6 @@ impl ActiveSession {
     /// Monitor reports caused by a preliminary focus command are not preferences.
     pub fn focus_window_for_preview(&self, hwnd: u64) {
         self.suppress_display_save.store(true, Ordering::Release);
-        // This is a one-shot raise, not a focus command to replay on future dials.
         let _ = self.ctrl_tx.send(Msg::FocusWindow { hwnd });
     }
 
@@ -871,11 +864,6 @@ impl Peer {
                 .await;
         }
         let _ = send.write_all(&Msg::Audio((self.audio.build_cfg)()).encode()).await;
-        if let Some(hwnd) = vs.focus_window {
-            let _ = send
-                .write_all(&Msg::FocusWindow { hwnd }.encode())
-                .await;
-        }
         let fps = self.throttle.load(Ordering::Relaxed);
         if fps != 0 {
             let _ = send.write_all(&Msg::Throttle { fps }.encode()).await;
@@ -2231,7 +2219,6 @@ fn flush_takeover_ctrl(
     let mut resync_audio = false;
     let mut resync_quality = false;
     let mut resync_watch = false;
-    let mut resync_focus = false;
     let mut pending_select_monitor: Option<u8> = None;
     let mut resync_keyframe = false;
 
@@ -2251,14 +2238,9 @@ fn flush_takeover_ctrl(
             Msg::Audio(_) => resync_audio = true,
             Msg::Quality(_) => resync_quality = true,
             Msg::WatchWindows { .. } => resync_watch = true,
-            Msg::FocusWindow { .. } => {
-                pending_select_monitor = None;
-                resync_focus = true;
-            }
-            Msg::SelectMonitor { index } => {
-                resync_focus = false;
-                pending_select_monitor = Some(index);
-            }
+            // A focus click supersedes an older monitor selection but is never replayed.
+            Msg::FocusWindow { .. } => pending_select_monitor = None,
+            Msg::SelectMonitor { index } => pending_select_monitor = Some(index),
             Msg::NeedKey { .. } => resync_keyframe = true,
             Msg::Throttle { .. } => {}
             other => {
@@ -2290,10 +2272,6 @@ fn flush_takeover_ctrl(
     }
     if let Some(index) = pending_select_monitor {
         let _ = out_tx.send(Msg::SelectMonitor { index });
-    } else if resync_focus {
-        let _ = out_tx.send(Msg::FocusWindow {
-            hwnd: vs.focus_window.unwrap_or(0),
-        });
     }
     // Reconcile with the new stream even if no lifecycle message was queued.
     let away = sync_viewer_lifecycle(&peer.throttle, out_tx);
@@ -2407,7 +2385,6 @@ mod tests {
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
-                focus_window: None,
                 watch_windows: WIN_WATCH_FULL,
             })),
             lobby,
@@ -2981,6 +2958,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn focus_window_is_sent_on_click_but_not_replayed_on_redial() {
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        let lobby = local_ep().await;
+        let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let session = ActiveSession::start(
+            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+            peer.on_poisoned_addrs, 0, 0, 60, false, false, peer.lobby, peer.vdisplay,
+            peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
+            99, 1, None, || {}, ready_rx,
+        );
+        ready.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for (rejoin, clicked) in [(false, 42), (true, 77)] {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin == rejoin));
+                // Pong marks the live control loop after any dial/takeover messages.
+                send.write_all(&Msg::Ping { t_us: 1 }.encode()).await.unwrap();
+                loop {
+                    let msg = read_msg(&mut recv).await.unwrap();
+                    assert!(!matches!(msg, Msg::FocusWindow { .. }), "focus replay before a click");
+                    if msg == (Msg::Pong { t_us: 1 }) { break; }
+                }
+                session.send(Msg::FocusWindow { hwnd: clicked });
+                loop {
+                    if let Msg::FocusWindow { hwnd } = read_msg(&mut recv).await.unwrap() {
+                        assert_eq!(hwnd, clicked);
+                        break;
+                    }
+                }
+                conn.close(if rejoin { CLOSE_NOT_MET } else { CLOSE_HANDOFF }.into(), b"test");
+            }
+        }).await.unwrap();
+        session.close();
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn ime_target_reaches_the_active_session_callback() {
         let lobby = local_ep().await;
         let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
@@ -3029,7 +3049,6 @@ mod tests {
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality: quality.clone(),
-                focus_window: Some(42),
                 watch_windows: 1,
             })),
             lobby,
@@ -3053,6 +3072,7 @@ mod tests {
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        ctrl_tx.send(Msg::FocusWindow { hwnd: 42 }).unwrap();
         ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
         ctrl_tx.send(Msg::MouseDelta { dx: -4, dy: 9 }).unwrap();
         ctrl_tx.send(Msg::ReleaseAll).unwrap();
@@ -3087,7 +3107,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
-        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. })));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. } | Msg::FocusWindow { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

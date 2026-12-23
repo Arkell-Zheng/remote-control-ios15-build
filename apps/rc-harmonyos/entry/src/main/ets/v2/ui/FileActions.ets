@@ -326,6 +326,7 @@ export struct TextPreviewSheet {
         Column({ space: 14 }) {
           Row({ space: 12 }) {
             LiquidIconTile({
+              darkOverlay: this.darkOverlay,
               symbol: this.item.isLink ? RcSymbols.WIFI : RcSymbols.CLIPBOARD,
               tint: this.palette.label,
               tileSize: 38,
@@ -548,6 +549,7 @@ export struct FileReceiveConsent {
           Row({ space: 12 }) {
             if (this.offer.textCount > 0 && this.offer.count === this.offer.textCount) {
               LiquidIconTile({
+                darkOverlay: this.darkOverlay,
                 symbol: RcSymbols.CLIPBOARD,
                 tint: this.palette.label,
                 tileSize: 40,
@@ -555,6 +557,7 @@ export struct FileReceiveConsent {
               })
             } else {
               DeviceFormIcon({
+                darkOverlay: this.darkOverlay,
                 form: this.device.form,
                 offline: false,
                 asking: false,
@@ -806,7 +809,7 @@ export struct FileShareTarget {
           .padding({ left: 4, right: 4 })
       }
 
-      LiquidGlassGroup({ cornerRadius: 18 }) {
+      LiquidGlassGroup({ cornerRadius: 18, darkOverlay: this.darkOverlay }) {
         if (this.computers.length === 0) {
           Stack({ alignContent: Alignment.Center }) {
             if (this.initError !== null) {
@@ -839,6 +842,7 @@ export struct FileShareTarget {
                   }
                   Row({ space: 12 }) {
                     DeviceFormIcon({
+                      darkOverlay: this.darkOverlay,
                       form: device.form,
                       offline: false,
                       asking: false,
@@ -1315,6 +1319,7 @@ export struct IncomingTextBanner {
     if (this.item !== null) {
       Row({ space: 10 }) {
         LiquidIconTile({
+          darkOverlay: this.darkOverlay,
           symbol: this.item.isLink ? RcSymbols.WIFI : RcSymbols.CLIPBOARD,
           tint: this.palette.label,
           tileSize: 34,

@@ -17,6 +17,7 @@ enum ScanStatusKind {
 @ComponentV2
 export struct QrScannerScreen {
   @Param open: boolean = true;
+  @Param useInlinePaste: boolean = false;
   @Event onDecodedCode: (code: string) => void = () => {};
   @Event onSwitchToPaste: () => void = () => {};
   @Event onClose: () => void = () => {};
@@ -178,7 +179,7 @@ export struct QrScannerScreen {
           })
         }
         .width('100%')
-        .padding({ left: 18, right: 18, top: this.env.safeTop + 12, bottom: 12 })
+        .padding({ left: this.env.safeLeft + 18, right: this.env.safeRight + 18, top: this.env.safeTop + 12, bottom: 12 })
         .alignItems(VerticalAlign.Center)
 
         // Center scanner card + manual fallback
@@ -247,6 +248,7 @@ export struct QrScannerScreen {
                 text: this.manualInput,
                 placeholder: this.strings.pastePlaceholder,
               })
+                .id('rcQrManualInput')
                 .fontSize(14.5)
                 .fontColor(this.palette.label)
                 .placeholderColor(this.palette.label3)
@@ -317,7 +319,13 @@ export struct QrScannerScreen {
               text: this.strings.scannerSwitchPaste,
               primary: false,
               darkOverlay: true,
-              onAction: () => this.onSwitchToPaste(),
+              onAction: () => {
+                if (this.useInlinePaste) {
+                  this.getUIContext().getFocusController().requestFocus('rcQrManualInput');
+                } else {
+                  this.onSwitchToPaste();
+                }
+              },
               onHaptic: () => this.onHaptic(),
             })
           }

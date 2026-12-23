@@ -1356,7 +1356,7 @@ struct HubLiveDesktop {
         .width('100%')
         .height('100%')
         .padding(14)
-        .backgroundColor(this.env.isDark ? '#E6101219' : '#EBEDF2FA')
+        .backgroundColor('#E6101219')
       } else if (
         this.phase === SessionPhase.Connecting ||
         this.phase === SessionPhase.WaitingConsent ||

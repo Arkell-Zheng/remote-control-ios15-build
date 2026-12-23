@@ -158,6 +158,8 @@ struct CompactSegmentedControl {
 export struct SettingsScreen {
   @Param appVersion: string = '1.2.3';
   @Param appVersionCode: number = 123;
+  @Param showQrScannerForEasyTier: boolean = false;
+  @Event onQrScannerChange: (open: boolean) => void = () => {};
   @Event onBack: () => void = () => {};
   @Event onRegisterBackHandler: (handler: (() => boolean) | null) => void = () => {};
   @Event onHaptic: () => void = () => {};
@@ -182,7 +184,7 @@ export struct SettingsScreen {
   @Local private easyTierCustomPeers: string = '';
   @Local private easyTierFormError: string | null = null;
   @Local private easyTierShowSaved: boolean = false;
-  @Local private showQrScannerForEasyTier: boolean = false;
+
 
   @Local private localReleaseNotes: ReleaseNotesPayload | null = null;
 
@@ -217,10 +219,7 @@ export struct SettingsScreen {
   }
 
   private handleBack(): boolean {
-    if (this.showQrScannerForEasyTier) {
-      this.showQrScannerForEasyTier = false;
-      return true;
-    }
+
     if (this.editingAutoUnlockDevice !== null) {
       this.editingAutoUnlockDevice = null;
       return true;
@@ -1169,7 +1168,7 @@ export struct SettingsScreen {
                   text: this.strings.isEn ? 'Scan QR' : '扫码同步',
                   primary: false,
                   onAction: () => {
-                    this.showQrScannerForEasyTier = true;
+                    this.onQrScannerChange(true);
                   },
                   onHaptic: () => this.onHaptic(),
                 })
@@ -1405,13 +1404,13 @@ export struct SettingsScreen {
           }
           .width('100%')
         }
-        .width('100%')
+        .width('92%')
         .constraintSize({ maxWidth: 420 })
         .padding(20)
         .borderRadius(24)
         .backgroundColor(this.palette.popBg)
         .border({ width: 1, color: this.palette.popBorder, radius: 24 })
-        .margin({ left: 24, right: 24 })
+        .onClick(() => {})
       }
       .width('100%')
       .height('100%')
@@ -1612,6 +1611,7 @@ export struct SettingsScreen {
         .backgroundColor(this.palette.sheetBg)
         .borderRadius({ topLeft: 28, topRight: 28 })
         .border({ width: 0.75, color: this.palette.sheetBorder, radius: { topLeft: 28, topRight: 28 } })
+        .onClick(() => {})
       }
       .width('100%')
       .height('100%')
@@ -1686,7 +1686,7 @@ export struct SettingsScreen {
         QrScannerScreen({
           open: true,
           onDecodedCode: async (code: string) => {
-            this.showQrScannerForEasyTier = false;
+            this.onQrScannerChange(false);
             const parsed: EasyTierRoom | null = parseEasyTierCode(code);
             if (parsed !== null) {
               if (await this.store.setEasyTier(code, true)) {
@@ -1703,12 +1703,9 @@ export struct SettingsScreen {
                 : '无效的 EasyTier 二维码';
             }
           },
-          onSwitchToPaste: () => {
-            this.showQrScannerForEasyTier = false;
-            this.easyTierExpanded = true;
-          },
+          useInlinePaste: true,
           onClose: () => {
-            this.showQrScannerForEasyTier = false;
+            this.onQrScannerChange(false);
           },
           onHaptic: () => this.onHaptic(),
         })

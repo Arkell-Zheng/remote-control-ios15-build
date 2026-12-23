@@ -38,6 +38,7 @@ import {
   initialArmedModifiers,
   kbmButtonLabelFontSizeSp,
   KbmEditorState,
+  resolveKbmPillOffsetPx,
   toggleArmedModifier,
   toggleBindingModifier,
 } from '../../entry/src/main/ets/v2/ui/VirtualKbmEditorLogic';
@@ -503,4 +504,17 @@ test('22. fireAimSupportsAllFourTriggerModesAndTurboRate', () => {
 
   editor = editor.cycleMode(fire.id);
   assert.equal(editor.selected?.triggerMode, KbmTriggerMode.HOLD);
+});
+
+test('23. resolveKbmPillOffsetPxRespectsDefaultTopYOnlyWhenUnsaved', () => {
+  // Default (landscape): uses margin (12).
+  assert.deepEqual(resolveKbmPillOffsetPx(null, 360, 780, 96, 32), [252, 12]);
+  // Portrait: uses explicit defaultTopY (58).
+  assert.deepEqual(resolveKbmPillOffsetPx(null, 360, 780, 96, 32, 12, 58), [252, 58]);
+  // Clamps defaultTopY to [margin, maxY].
+  assert.deepEqual(resolveKbmPillOffsetPx(null, 360, 780, 96, 32, 12, 4), [252, 12]);
+  assert.deepEqual(resolveKbmPillOffsetPx(null, 360, 90, 96, 32, 12, 58), [252, 46]);
+  // Saved position ignores defaultTopY and keeps normal clamping.
+  assert.deepEqual(resolveKbmPillOffsetPx({ x: 0, y: 0 }, 360, 780, 96, 32, 12, 58), [12, 12]);
+  assert.deepEqual(resolveKbmPillOffsetPx({ x: 1, y: 0.5 }, 360, 780, 96, 32, 12, 58), [252, 374]);
 });

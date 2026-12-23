@@ -1,5 +1,6 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
+import { inputDevice } from '@kit.InputKit';
 import { preferences } from '@kit.ArkData';
 import {
   applyThemeMode,
@@ -144,6 +145,7 @@ export struct AppRoot {
 
   @Local private settingsOpen: boolean = false;
   @Local private qrScannerOpen: boolean = false;
+  @Local private hasHardwareKeyboard: boolean = false;
   @Local private openAddSheetNonce: number = 0;
   @Local private showOnboardingGuide: boolean = false;
   @Local private postUpdateNotes: ReleaseNotesPayload | null = null;
@@ -159,6 +161,11 @@ export struct AppRoot {
   private fullscreenBackHandler: (() => boolean) | null = null;
   private settingsBackHandler: (() => boolean) | null = null;
   private devicesBackHandler: (() => boolean) | null = null;
+
+  private keyboardScanGeneration: number = 0;
+  private readonly onInputDeviceChange = (_event: inputDevice.DeviceListener): void => {
+    this.refreshHardwareKeyboard();
+  };
 
   private readonly boundBackHandler: () => boolean = (): boolean => this.handleBackPress();
   private readonly boundPageShowHandler: () => void = (): void => this.handlePageShow();
@@ -233,6 +240,8 @@ export struct AppRoot {
   }
 
   aboutToAppear(): void {
+    inputDevice.on('change', this.onInputDeviceChange);
+    this.refreshHardwareKeyboard();
     activeBackPressHandler = this.boundBackHandler;
     activePageShowHandler = this.boundPageShowHandler;
     activePageHideHandler = this.boundPageHideHandler;
@@ -250,6 +259,8 @@ export struct AppRoot {
   }
 
   aboutToDisappear(): void {
+    inputDevice.off('change', this.onInputDeviceChange);
+    this.keyboardScanGeneration++;
     if (activeBackPressHandler === this.boundBackHandler) {
       activeBackPressHandler = null;
     }
@@ -306,6 +317,27 @@ export struct AppRoot {
     }
 
     this.syncWindowChrome();
+  }
+
+  private async refreshHardwareKeyboard(): Promise<void> {
+    const generation = ++this.keyboardScanGeneration;
+    let ids: number[];
+    try {
+      ids = await inputDevice.getDeviceList();
+    } catch {
+      return;
+    }
+    if (generation !== this.keyboardScanGeneration) {
+      return;
+    }
+    this.hasHardwareKeyboard = ids.some((id: number): boolean => {
+      try {
+        return inputDevice.getKeyboardTypeSync(id) === inputDevice.KeyboardType.ALPHABETIC_KEYBOARD &&
+          !inputDevice.getDeviceInfoSync(id).isVirtual;
+      } catch {
+        return false; // May be unplugged between enumeration and inspection.
+      }
+    });
   }
 
   @Monitor('store.sessionPhase', 'env.isDark', 'qrScannerOpen', 'store.themeMode')
@@ -502,7 +534,15 @@ export struct AppRoot {
         this.store.showToast(this.strings.isEn ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败');
       }
     } else {
-      this.store.pasteCode(trimmed);
+      try {
+        await this.store.pasteCode(trimmed);
+        const feedback = this.store.pasteFeedback;
+        if (feedback !== null && !feedback.ok) {
+          this.store.showToast(feedback.message);
+        }
+      } catch {
+        this.store.showToast(this.strings.pasteParseError);
+      }
     }
   }
 
@@ -541,7 +581,7 @@ export struct AppRoot {
   }
 
   private handleBackPress(): boolean {
-    if (this.confirmOffer !== null) {
+    if (this.confirmOffer !== null && this.confirmOfferDevice !== null) {
       this.store.declineFileOffer(this.confirmOffer.peer, this.confirmOffer);
       return true;
     }
@@ -695,7 +735,7 @@ export struct AppRoot {
       .padding({
         left: 14 + this.env.safeLeft,
         right: 14 + this.env.safeRight,
-        top: this.env.safeTop + 10,
+        top: this.env.safeTop + (this.isFullscreenLayer ? 50 : 0) + 10,
       })
       .transition(MotionTransitions.popover())
     }
@@ -785,20 +825,6 @@ export struct AppRoot {
         onHaptic: () => this.triggerUiHaptic(),
       })
 
-      // File receive consent card
-      FileReceiveConsent({
-        offer: this.confirmOffer,
-        device: this.confirmOfferDevice,
-        darkOverlay: this.isFullscreenLayer,
-        onAccept: (peer: string, offer: FileOfferItem) => {
-          this.store.acceptFileOffer(peer, offer);
-        },
-        onDecline: (peer: string, offer: FileOfferItem) => {
-          this.store.declineFileOffer(peer, offer);
-        },
-        onHaptic: () => this.triggerUiHaptic(),
-      })
-
       // Text preview sheet
       TextPreviewSheet({
         item: this.store.previewTextItem,
@@ -882,6 +908,10 @@ export struct AppRoot {
             Stack() {
               SettingsScreen({
                 appVersion: this.appVersion,
+                showQrScannerForEasyTier: this.qrScannerOpen,
+                onQrScannerChange: (open: boolean) => {
+                  this.qrScannerOpen = open;
+                },
                 appVersionCode: this.appVersionCode,
                 onBack: () => this.closeSettings(),
                 onRegisterBackHandler: (handler: (() => boolean) | null) => {
@@ -902,7 +932,7 @@ export struct AppRoot {
             )
           }
 
-          if (this.qrScannerOpen) {
+          if (this.qrScannerOpen && !this.settingsOpen) {
             Stack() {
               QrScannerScreen({
                 open: true,
@@ -953,7 +983,7 @@ export struct AppRoot {
         Stack() {
           FullscreenScreen({
             hostWindow: getActiveWindow(),
-            hasHardwareKeyboard: false,
+            hasHardwareKeyboard: this.hasHardwareKeyboard,
             backdrop: this.overlayBackdrop,
             onExitToHub: () => this.handleExitFullscreenToHub(),
             onDisconnect: () => this.handleDisconnectToDevices(),
@@ -970,6 +1000,20 @@ export struct AppRoot {
 
       // Session-layer overlays (Hub & Fullscreen)
       this.buildSessionOverlays()
+
+      // File receive consent card
+      FileReceiveConsent({
+        offer: this.confirmOffer,
+        device: this.confirmOfferDevice,
+        darkOverlay: this.isFullscreenLayer,
+        onAccept: (peer: string, offer: FileOfferItem) => {
+          this.store.acceptFileOffer(peer, offer);
+        },
+        onDecline: (peer: string, offer: FileOfferItem) => {
+          this.store.declineFileOffer(peer, offer);
+        },
+        onHaptic: () => this.triggerUiHaptic(),
+      })
 
       // Floating Liquid Glass Toast
       this.buildToastOverlay()

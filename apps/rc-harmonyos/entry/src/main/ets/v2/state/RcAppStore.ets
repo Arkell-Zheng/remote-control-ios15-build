@@ -38,6 +38,7 @@ import {
   ThemeMode,
   TouchMode,
   VdisplayPref,
+  VDRIVER_INSTALLED,
   VDRIVER_NOT_INSTALLED,
 } from '../model/Models';
 import type {
@@ -977,9 +978,9 @@ export class RcAppStore {
       case 'hint': {
         this.hintCode = ev.code;
         this.hintMessage = stringsFor(windowEnv.effectiveLang).localizeNativeMessage(ev.message);
-        if (ev.code === HINT_NO_DISPLAY && !this.noDisplayDismissed) {
-          this.createDisplayForNoDisplay = true;
-          this.createDisplayOpen = true;
+        if (ev.code === HINT_NO_DISPLAY && !this.noDisplayDismissed &&
+          !this.hostMac && this.vdriverStatus === VDRIVER_INSTALLED) {
+          this.openCreateDisplay(true);
         }
         break;
       }
@@ -1028,6 +1029,9 @@ export class RcAppStore {
       }
       case 'vdisplayError': {
         this.vdisplayError = ev.message.length > 0 ? ev.message : null;
+        if (this.vdisplayError !== null && !this.createDisplayOpen) {
+          this.showToast(stringsFor(windowEnv.effectiveLang).localizeNativeMessage(this.vdisplayError));
+        }
         break;
       }
       case 'vdriverStatus': {
@@ -1643,6 +1647,7 @@ export class RcAppStore {
   }
 
   openCreateDisplay(forNoDisplay: boolean = false): void {
+    this.vdisplayError = null;
     this.createDisplayForNoDisplay = forNoDisplay;
     this.createDisplayOpen = true;
   }
@@ -2308,7 +2313,7 @@ export class RcAppStore {
 
   private upsertPendingOffer(offer: FileOfferItem): void {
     const filtered: FileOfferItem[] = this.pendingOffers.filter(
-      (existing: FileOfferItem): boolean => !(existing.peer === offer.peer && existing.batch === offer.batch),
+      (existing: FileOfferItem): boolean => existing.peer !== offer.peer,
     );
     if (offer.count > 0 || offer.textCount > 0) {
       filtered.push(offer);

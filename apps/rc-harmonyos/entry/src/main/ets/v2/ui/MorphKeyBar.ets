@@ -418,9 +418,9 @@ struct MorphShortcutChip {
 /**
  * P3 Morphing Capsule Keyboard Bar — 1:1 V2 port of Android `MorphKeyboardBar`.
  *
- * - Wide idle single row: `[‹] [Shortcuts scroll] | [Draft preview] [Aa 输入法] [⌨ 全键盘] [⋮⋮]`
- * - Wide focused takeover: `[⚡] [Full-width auto-growing Draft Box] [Aa 输入法] [⋮⋮]`
- * - Portrait compact 2 rows: Row 1 `[‹] [Shortcuts scroll] [Aa] [⌨] [⋮⋮]`, Row 2 `[Full-width Draft Box]`
+ * - Wide idle single row: `[‹] [Shortcuts scroll] | [Draft preview] [Aa 输入法] [⌨ 全键盘]`
+ * - Wide focused takeover: `[⚡] [Full-width auto-growing Draft Box] [Aa 输入法]`
+ * - Portrait compact 2 rows: Row 1 `[‹] [Shortcuts scroll] [Aa] [⌨]`, Row 2 `[Full-width Draft Box]`
  */
 @ComponentV2
 export struct MorphKeyboardBar {
@@ -429,7 +429,6 @@ export struct MorphKeyboardBar {
   @Param draftText: string = MORPH_DRAFT_SENTINEL;
   @Param imeMode: MorphImeMode = MorphImeMode.None;
   @Param pcKeyboardOpen: boolean = false;
-  @Param dragging: boolean = false;
   @Param shortcutOrder: ReadonlyArray<string> = [];
   @Param customKeys: ReadonlyArray<MorphShortcutDef> = [];
   @Param modStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
@@ -944,28 +943,6 @@ export struct MorphKeyboardBar {
     })
   }
 
-  @Builder
-  private buildRightGrabHandle(): void {
-    Stack({ alignContent: Alignment.Center }) {
-      Column({ space: this.slim ? 3 : 3.5 }) {
-        ForEach([0, 1, 2], (_r: number) => {
-          Row({ space: this.slim ? 3 : 3.5 }) {
-            Circle({ width: this.slim ? 2.5 : 3, height: this.slim ? 2.5 : 3 })
-              .fill(this.dragging ? '#E8F5F5F7' : '#78FFFFFF')
-            Circle({ width: this.slim ? 2.5 : 3, height: this.slim ? 2.5 : 3 })
-              .fill(this.dragging ? '#E8F5F5F7' : '#78FFFFFF')
-          }
-        }, (r: number) => `dot_row_${r}`)
-      }
-      .alignItems(HorizontalAlign.Center)
-    }
-    .width(this.slim ? 32 : 26)
-    .height(this.slim ? 36 : 32)
-    .borderRadius(999)
-    .backgroundColor(this.dragging ? '#28FFFFFF' : '#00000000')
-    .accessibilityText(this.isEn ? 'Drag keyboard bar' : '拖动键盘栏')
-  }
-
   build() {
     Column() {
       if (this.isWide) {
@@ -997,8 +974,6 @@ export struct MorphKeyboardBar {
           if (!this.wideTakeover) {
             this.buildPcBtn()
           }
-
-          this.buildRightGrabHandle()
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -1009,14 +984,13 @@ export struct MorphKeyboardBar {
           bottom: this.slim ? 2 : 4,
         })
       } else {
-        // Portrait (narrow): compact 2 rows with [⋮⋮] on Row 1 far-right and full-width Draft Box on Row 2
+        // Portrait: compact controls above the full-width draft box.
         Column({ space: 5 }) {
           Row({ space: 5 }) {
             this.buildLeftBtn()
             this.buildShortcutStrip()
             this.buildDirectImeBtn()
             this.buildPcBtn()
-            this.buildRightGrabHandle()
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -1036,12 +1010,12 @@ export struct MorphKeyboardBar {
     .clip(true)
     .backgroundColor('#EB14151A')
     .border({
-      width: this.dragging ? 1.25 : 0.75,
-      color: this.dragging ? '#75FFFFFF' : '#38FFFFFF',
+      width: 0.75,
+      color: '#38FFFFFF',
       radius: this.barRadius,
     })
     .shadow({
-      radius: this.dragging ? 16 : 10,
+      radius: 10,
       color: '#66000000',
       offsetX: 0,
       offsetY: 4,
@@ -1354,14 +1328,21 @@ export struct MorphShortcutCustomizerContent {
         .height(0.5)
         .backgroundColor('#17FFFFFF')
 
-      Text(
-        this.isEn
-          ? 'Live 1:1 preview above · drag slider to resize'
-          : '上方半透明键盘条 1:1 实时预览 · 拖动滑条调横屏宽度',
-      )
-        .fontColor('#8FEBEBF5')
-        .fontSize(10.5)
-        .width('100%')
+      Scroll() {
+        this.buildShortcutSettings()
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Auto)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private buildShortcutSettings(): void {
+    Column({ space: 8 }) {
 
       // Landscape keyboard bar width slider (50%..100%) + presets
       Column({ space: 6 }) {
@@ -1683,68 +1664,62 @@ export struct MorphShortcutCustomizerContent {
         .padding(10)
       }
 
-      // Pool of available keys (scrollable)
-      Scroll() {
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-          ForEach(this.poolKeys, (def: MorphShortcutDef) => {
-            Row({ space: 4 }) {
-              if (def.id === 'bksp') {
-                Text('＋')
-                  .fontColor('#D6FFFFFF')
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
+      // Pool of available keys
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+        ForEach(this.poolKeys, (def: MorphShortcutDef) => {
+          Row({ space: 4 }) {
+            if (def.id === 'bksp') {
+              Text('＋')
+                .fontColor('#D6FFFFFF')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
 
-                MorphBackspaceIcon({
-                  tint: '#D6FFFFFF',
-                  iconWidth: 16,
-                  iconHeight: 11.5,
-                })
-              } else {
-                Text(this.macHost ? `＋ ${macMorphPoolLabel(def, this.isEn)}` : `＋ ${def.labelEn}`)
-                  .fontColor('#D6FFFFFF')
-                  .fontSize(11.5)
-                  .fontWeight(FontWeight.Medium)
-                  .maxLines(1)
-              }
-
-              if (def.isCustom) {
-                Stack({ alignContent: Alignment.Center }) {
-                  Text('×')
-                    .fontColor('#CCFFFFFF')
-                    .fontSize(10)
-                }
-                .width(17)
-                .height(17)
-                .borderRadius(999)
-                .backgroundColor('#24FFFFFF')
-                .onClick(() => {
-                  this.onHaptic();
-                  this.onDeleteCustomKey(def.id);
-                })
-              }
+              MorphBackspaceIcon({
+                tint: '#D6FFFFFF',
+                iconWidth: 16,
+                iconHeight: 11.5,
+              })
+            } else {
+              Text(this.macHost ? `＋ ${macMorphPoolLabel(def, this.isEn)}` : `＋ ${def.labelEn}`)
+                .fontColor('#D6FFFFFF')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .maxLines(1)
             }
-            .height(29)
-            .borderRadius(999)
-            .backgroundColor('#12FFFFFF')
-            .border({ width: 0.5, color: '#29FFFFFF', radius: 999 })
-            .padding({ left: 9, right: def.isCustom ? 5 : 9 })
-            .margin({ right: 6, bottom: 6 })
-            .alignItems(VerticalAlign.Center)
-            .onClick(() => {
-              this.onHaptic();
-              if (!this.order.includes(def.id)) {
-                this.onOrderChange(this.order.concat([def.id]));
+
+            if (def.isCustom) {
+              Stack({ alignContent: Alignment.Center }) {
+                Text('×')
+                  .fontColor('#CCFFFFFF')
+                  .fontSize(10)
               }
-            })
-          }, (def: MorphShortcutDef) => def.id)
-        }
-        .width('100%')
-        .padding({ bottom: 4 })
+              .width(17)
+              .height(17)
+              .borderRadius(999)
+              .backgroundColor('#24FFFFFF')
+              .onClick(() => {
+                this.onHaptic();
+                this.onDeleteCustomKey(def.id);
+              })
+            }
+          }
+          .height(29)
+          .borderRadius(999)
+          .backgroundColor('#12FFFFFF')
+          .border({ width: 0.5, color: '#29FFFFFF', radius: 999 })
+          .padding({ left: 9, right: def.isCustom ? 5 : 9 })
+          .margin({ right: 6, bottom: 6 })
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            this.onHaptic();
+            if (!this.order.includes(def.id)) {
+              this.onOrderChange(this.order.concat([def.id]));
+            }
+          })
+        }, (def: MorphShortcutDef) => def.id)
       }
-      .scrollable(ScrollDirection.Vertical)
-      .scrollBar(BarState.Auto)
-      .constraintSize({ maxHeight: 210 })
       .width('100%')
+      .padding({ bottom: 4 })
     }
     .width('100%')
   }

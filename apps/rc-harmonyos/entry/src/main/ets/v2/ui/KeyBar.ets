@@ -502,10 +502,10 @@ export struct RemoteKeyBar {
         .backgroundColor('#EB16171C')
         .border({ width: 0.75, color: '#29FFFFFF', radius: 20 })
         .padding({
-          left: this.compact ? 8 : 6,
-          right: this.compact ? 8 : 6,
+          left: this.env.safeLeft + (this.compact ? 8 : 6),
+          right: this.env.safeRight + (this.compact ? 8 : 6),
           top: this.compact ? 5 : 7,
-          bottom: this.compact ? 5 : 7,
+          bottom: this.env.safeBottom + (this.compact ? 5 : 7),
         })
         .onTouch((event: TouchEvent) => {
           event.stopPropagation();

@@ -591,7 +591,7 @@ export struct FeedbackMatrix {
 
   build() {
     Column({ space: 10 }) {
-      LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
+      LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: this.darkOverlay }) {
         FeedbackMatrixTable({
           prefs: this.prefs,
           darkOverlay: this.darkOverlay,

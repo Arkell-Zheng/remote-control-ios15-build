@@ -204,6 +204,7 @@ export struct RemoteDirectImeSink {
   @Param hostWindow: window.Window | undefined = undefined;
 
   @Event onCommitText: (text: string, withEnter: boolean) => void = () => {};
+  @Event onHardwareKeyEvent: (event: KeyEvent) => boolean = (_event: KeyEvent): boolean => false;
   @Event onKey: (scan: number) => void = () => {};
   @Event onModifierChordText: (text: string) => void = () => {};
   @Event onFocused: () => void = () => {};
@@ -588,7 +589,7 @@ export struct RemoteDirectImeSink {
         this.handleTextChange(value, previewText);
       })
       .onKeyPreIme((event: KeyEvent): boolean => {
-        return this.handleSpecialKey(event);
+        return (this.effectivelyActive && this.onHardwareKeyEvent(event)) || this.handleSpecialKey(event);
       })
       .onKeyEvent((event: KeyEvent) => {
         this.handleSpecialKey(event);

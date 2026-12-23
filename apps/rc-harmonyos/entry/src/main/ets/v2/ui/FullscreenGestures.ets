@@ -284,7 +284,7 @@ export struct FullscreenGestures {
   @Event onDirectDragPos: (pos: Offset | null) => void = (_pos: Offset | null): void => {};
   @Event onTriggerRipple: (pos: Offset, isRight: boolean) => void =
     (_pos: Offset, _isRight: boolean): void => {};
-  @Event onHardwareKeyEvent: (event: KeyEvent) => void = (_event: KeyEvent): void => {};
+  @Event onHardwareKeyEvent: (event: KeyEvent) => boolean = (_event: KeyEvent): boolean => false;
   @Event onReleaseAllKeys: () => void = EMPTY_VOID;
   @Event onContainerSizeChange: (size: IntSize) => void = (_size: IntSize): void => {};
 
@@ -431,6 +431,13 @@ export struct FullscreenGestures {
       this.cancelAllActiveInteractions();
       this.externalMouseCtrl.releaseAll();
       this.onReleaseAllKeys();
+    }
+  }
+
+  @Monitor('imeActive', 'sheetCoveringDesktop')
+  onDesktopUncovered(): void {
+    if (this.connected && !this.imeActive && !this.sheetCoveringDesktop) {
+      this.requestFocusIfAllowed();
     }
   }
 
@@ -721,6 +728,9 @@ export struct FullscreenGestures {
   }
 
   private requestFocusIfAllowed(): boolean {
+    if (!this.env.pageVisible) {
+      return false;
+    }
     return requestDesktopFocusIfUnblocked(
       this.getUIContext(),
       this.focusId,
@@ -1372,6 +1382,7 @@ export struct FullscreenGestures {
         this.onMenuExpandedChange(false);
         return true;
       }
+      this.requestFocusIfAllowed();
       const mapped = this.liveMapToStream(new Offset(penTouch.x, penTouch.y), true);
       if (mapped === null) {
         return true;
@@ -1512,6 +1523,7 @@ export struct FullscreenGestures {
         this.nativeTouchInput.cancel();
         return;
       }
+      this.requestFocusIfAllowed();
       if (primary === null) {
         primary = activeTouches[0];
       }
@@ -1738,6 +1750,7 @@ export struct FullscreenGestures {
         return;
       }
 
+      this.requestFocusIfAllowed();
       const useDirect = this.allowDirectMultiTouch && this.touchMode === TouchMode.Direct;
       if (useDirect) {
         this.activeTouchRoute = ActiveTouchRoute.Direct;
@@ -1890,6 +1903,9 @@ export struct FullscreenGestures {
         this.onMenuExpandedChange(false);
         return;
       }
+      if (!this.isPointInBlockedRect(event.x, event.y)) {
+        this.requestFocusIfAllowed();
+      }
       this.moveExternalMouseTo(event.x, event.y, true);
       this.externalMouseCtrl.onMouseEvent(event, nowMs);
       return;
@@ -2006,6 +2022,7 @@ export struct FullscreenGestures {
       .height('100%')
       .backgroundColor(Color.Transparent)
       .focusable(true)
+      .focusOnTouch(this.connected && this.gesturesEnabled && !this.imeActive && !this.sheetCoveringDesktop)
       .defaultFocus(true)
       .hitTestBehavior(HitTestMode.Default)
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
@@ -2036,10 +2053,9 @@ export struct FullscreenGestures {
         this.handleFocusLost();
       })
       .onKeyEvent((event: KeyEvent): void => {
-        if (this.imeActive || this.sheetCoveringDesktop) {
-          return;
+        if (this.onHardwareKeyEvent(event)) {
+          event.stopPropagation();
         }
-        this.onHardwareKeyEvent(event);
       })
   }
 }

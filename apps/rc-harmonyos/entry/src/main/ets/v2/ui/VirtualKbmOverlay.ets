@@ -24,12 +24,14 @@ import { DarkRcPalette, RcRadii } from './Theme';
 import {
   kbmButtonLabelFontSizeSp,
   kbmEditorControlLabel,
+  PILL_SNAP_MARGIN_DP,
   resolveKbmPillOffsetPx,
   snapAndNormalizeKbmPillPos,
 } from './VirtualKbmEditorLogic';
 
 const PILL_WIDTH_VP: number = 96;
 const PILL_HEIGHT_VP: number = 32;
+const PILL_PORTRAIT_DEFAULT_TOP_Y_VP: number = 58;
 const WHEEL_RING_RADIUS_VP: number = 78;
 
 @ComponentV2
@@ -370,7 +372,8 @@ export struct VirtualKbmOverlay {
   }
 
   private resolveControlCenter(control: KbmControl): [number, number] {
-    if (control.type === KbmControlType.STICK && this.snapshot.stickCenterPx !== null) {
+    if (control.type === KbmControlType.STICK && this.snapshot.pressedControlIds.has(control.id) &&
+      this.snapshot.stickCenterPx !== null) {
       return this.snapshot.stickCenterPx;
     }
     if (
@@ -389,7 +392,15 @@ export struct VirtualKbmOverlay {
     if (this.pillDragging) {
       return [this.pillDragX, this.pillDragY];
     }
-    return resolveKbmPillOffsetPx(this.pillPos, this.innerW, this.innerH, PILL_WIDTH_VP, PILL_HEIGHT_VP);
+    return resolveKbmPillOffsetPx(
+      this.pillPos,
+      this.innerW,
+      this.innerH,
+      PILL_WIDTH_VP,
+      PILL_HEIGHT_VP,
+      PILL_SNAP_MARGIN_DP,
+      this.isPortrait ? PILL_PORTRAIT_DEFAULT_TOP_Y_VP : PILL_SNAP_MARGIN_DP,
+    );
   }
 
   @Builder
@@ -424,9 +435,9 @@ export struct VirtualKbmOverlay {
       KbmOverlayStick({
         control: control,
         opacityVal: this.profile.opacity,
-        active: this.snapshot.stickActive || this.snapshot.pressedControlIds.has(control.id),
-        offsetX: this.snapshot.stickKnobOffsetPx[0],
-        offsetY: this.snapshot.stickKnobOffsetPx[1],
+        active: this.snapshot.pressedControlIds.has(control.id),
+        offsetX: this.snapshot.pressedControlIds.has(control.id) ? this.snapshot.stickKnobOffsetPx[0] : 0,
+        offsetY: this.snapshot.pressedControlIds.has(control.id) ? this.snapshot.stickKnobOffsetPx[1] : 0,
       })
         .position({
           x: this.resolveControlCenter(control)[0],
@@ -490,6 +501,7 @@ export struct VirtualKbmOverlay {
       y: this.pillOffset()[1],
     })
     .hitTestBehavior(HitTestMode.Block)
+    .onTouch((event: TouchEvent): void => { event.stopPropagation(); })
     .onClick((): void => {
       if (this.engine !== null) {
         this.engine.toggleManualCursorUnlock();
@@ -511,6 +523,8 @@ export struct VirtualKbmOverlay {
             this.innerH,
             PILL_WIDTH_VP,
             PILL_HEIGHT_VP,
+            PILL_SNAP_MARGIN_DP,
+            this.isPortrait ? PILL_PORTRAIT_DEFAULT_TOP_Y_VP : PILL_SNAP_MARGIN_DP,
           );
           this.pillStartX = cur[0];
           this.pillStartY = cur[1];
@@ -549,14 +563,16 @@ export struct VirtualKbmOverlay {
     Column() {
       Stack({ alignContent: Alignment.TopStart }) {
         if (this.innerW > 0 && this.innerH > 0) {
-          ForEach(
-            this.activeControls,
-            (control: KbmControl): void => {
-              this.renderControl(control)
-            },
-            (control: KbmControl): string =>
-              `${this.isPortrait ? 'p' : 'l'}|${Math.round(this.innerW)}x${Math.round(this.innerH)}|${control.id}|${control.x}|${control.y}|${control.scale}|${control.triggerMode}|${control.turboRateHz}|${kbmEditorControlLabel(control)}`,
-          )
+          if (!this.snapshot.effectiveCursorUnlocked) {
+            ForEach(
+              this.activeControls,
+              (control: KbmControl): void => {
+                this.renderControl(control)
+              },
+              (control: KbmControl): string =>
+                `${this.isPortrait ? 'p' : 'l'}|${Math.round(this.innerW)}x${Math.round(this.innerH)}|${control.id}|${control.x}|${control.y}|${control.scale}|${control.triggerMode}|${control.turboRateHz}|${kbmEditorControlLabel(control)}`,
+            )
+          }
 
           if (this.showCursorPill) {
             this.renderCursorUnlockPill()

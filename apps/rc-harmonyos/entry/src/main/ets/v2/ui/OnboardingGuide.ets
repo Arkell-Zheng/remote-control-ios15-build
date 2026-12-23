@@ -345,7 +345,7 @@ struct GestureMiniCard {
     .borderRadius(16)
     .backgroundColor('#16FFFFFF')
     .border({ width: 0.7, color: '#24FFFFFF', radius: 16 })
-    .layoutWeight(1)
+    .width('100%')
   }
 }
 
@@ -373,6 +373,7 @@ export struct HubFlingTutorialOverlay {
 
         Column({ space: 14 }) {
           LiquidIconTile({
+            darkOverlay: true,
             symbol: RcSymbols.DISPLAY,
             tint: DarkRcPalette.accent,
             tileSize: 48,
@@ -476,69 +477,78 @@ export struct FullscreenGestureTutorialOverlay {
           .backgroundColor('#B8000000')
           .onClick(() => this.onDismiss())
 
-        Column({ space: 14 }) {
-          Text(this.strings.isEn ? 'Touch Gestures' : '全屏触控手势')
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(DarkRcPalette.label)
+        Scroll() {
+          Column({ space: 14 }) {
+            Text(this.strings.isEn ? 'Touch Gestures' : '全屏触控手势')
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(DarkRcPalette.label)
+              .width('100%')
+
+            Row({ space: 4 }) {
+              this.buildModePill(this.strings.fsTrackpad, TouchMode.Trackpad)
+              this.buildModePill(this.strings.fsDirectTouch, TouchMode.Direct)
+            }
+            .width('100%')
+            .padding(3)
+            .borderRadius(12)
+            .backgroundColor('#16FFFFFF')
+
+            // 2x2 animated gesture cards
+            Row({ space: 10 }) {
+              GestureMiniCard({
+                kind: 0,
+                title: this.mode === TouchMode.Direct
+                  ? (this.strings.isEn ? 'Tap' : '轻点')
+                  : (this.strings.isEn ? 'Slide & Tap' : '滑动与轻点'),
+                detail: this.mode === TouchMode.Direct
+                  ? (this.strings.isEn ? 'Instant left-click at finger' : '指尖即点即左键')
+                  : (this.strings.isEn ? 'Move cursor, tap to click' : '移动光标，轻点左键'),
+              })
+                .layoutWeight(1)
+              GestureMiniCard({
+                kind: 1,
+                title: this.strings.isEn ? 'Hold 0.3s' : '长按 0.3 秒',
+                detail: this.mode === TouchMode.Direct
+                  ? (this.strings.isEn ? 'Release: right-click; drag: select' : '松手右键，拖走划选')
+                  : (this.strings.isEn ? 'Release for right-click menu' : '松手呼出右键菜单'),
+              })
+                .layoutWeight(1)
+            }
             .width('100%')
 
-          Row({ space: 4 }) {
-            this.buildModePill(this.strings.fsTrackpad, TouchMode.Trackpad)
-            this.buildModePill(this.strings.fsDirectTouch, TouchMode.Direct)
-          }
-          .width('100%')
-          .padding(3)
-          .borderRadius(12)
-          .backgroundColor('#16FFFFFF')
+            Row({ space: 10 }) {
+              GestureMiniCard({
+                kind: 2,
+                title: this.strings.isEn ? '2-Finger Scroll' : '双指滚动',
+                detail: this.strings.isEn ? 'Drag two fingers to scroll' : '双指同向滑滚动页面',
+              })
+                .layoutWeight(1)
+              GestureMiniCard({
+                kind: 3,
+                title: this.strings.isEn ? 'Pinch Zoom' : '双指缩放',
+                detail: this.strings.isEn ? 'Pinch to zoom & pan view' : '张合缩放并平移画面',
+              })
+                .layoutWeight(1)
+            }
+            .width('100%')
 
-          // 2x2 animated gesture cards
-          Row({ space: 10 }) {
-            GestureMiniCard({
-              kind: 0,
-              title: this.mode === TouchMode.Direct
-                ? (this.strings.isEn ? 'Tap' : '轻点')
-                : (this.strings.isEn ? 'Slide & Tap' : '滑动与轻点'),
-              detail: this.mode === TouchMode.Direct
-                ? (this.strings.isEn ? 'Instant left-click at finger' : '指尖即点即左键')
-                : (this.strings.isEn ? 'Move cursor, tap to click' : '移动光标，轻点左键'),
-            })
-            GestureMiniCard({
-              kind: 1,
-              title: this.strings.isEn ? 'Hold 0.3s' : '长按 0.3 秒',
-              detail: this.mode === TouchMode.Direct
-                ? (this.strings.isEn ? 'Release: right-click; drag: select' : '松手右键，拖走划选')
-                : (this.strings.isEn ? 'Release for right-click menu' : '松手呼出右键菜单'),
+            LiquidSheetButton({
+              text: this.strings.isEn ? 'Start Controlling' : '开始操控',
+              primary: true,
+              darkOverlay: true,
+              onAction: () => this.onDismiss(),
+              onHaptic: () => this.onHaptic(),
             })
           }
           .width('100%')
-
-          Row({ space: 10 }) {
-            GestureMiniCard({
-              kind: 2,
-              title: this.strings.isEn ? '2-Finger Scroll' : '双指滚动',
-              detail: this.strings.isEn ? 'Drag two fingers to scroll' : '双指同向滑滚动页面',
-            })
-            GestureMiniCard({
-              kind: 3,
-              title: this.strings.isEn ? 'Pinch Zoom' : '双指缩放',
-              detail: this.strings.isEn ? 'Pinch to zoom & pan view' : '张合缩放并平移画面',
-            })
-          }
-          .width('100%')
-
-          LiquidSheetButton({
-            text: this.strings.isEn ? 'Start Controlling' : '开始操控',
-            primary: true,
-            darkOverlay: true,
-            onAction: () => this.onDismiss(),
-            onHaptic: () => this.onHaptic(),
-          })
+          .padding(18)
         }
+        .scrollable(ScrollDirection.Vertical)
         .width('92%')
-        .constraintSize({ maxWidth: 400 })
-        .padding(18)
+        .constraintSize({ maxWidth: 400, maxHeight: '92%' })
         .borderRadius(24)
+        .clip(true)
         .backdropBlur(28)
         .backgroundColor('#F01C1D24')
         .border({ width: 1, color: DarkRcPalette.rimHi, radius: 24 })
@@ -576,6 +586,7 @@ export struct MorphKeyboardTutorialOverlay {
 
         Column({ space: 14 }) {
           LiquidIconTile({
+            darkOverlay: true,
             symbol: RcSymbols.KEYBOARD,
             tint: DarkRcPalette.accent,
             tileSize: 48,
@@ -648,6 +659,7 @@ export struct VirtualGamepadTutorialOverlay {
 
         Column({ space: 14 }) {
           LiquidIconTile({
+            darkOverlay: true,
             symbol: RcSymbols.GAMEPAD,
             tint: DarkRcPalette.accent,
             tileSize: 48,
@@ -722,81 +734,77 @@ export struct ControlCenterGuidePage {
   }
 
   build() {
-    Scroll() {
-      Column({ space: 12 }) {
-        ForEach(this.sections, (section: GuideSection) => {
-          LiquidGlassGroup({ cornerRadius: 18 }) {
-            Column() {
-              Row({ space: 10 }) {
-                SymbolGlyph(section.icon)
-                  .fontSize(18)
-                  .fontColor([this.palette.accent])
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+    Column({ space: 12 }) {
+      ForEach(this.sections, (section: GuideSection) => {
+        LiquidGlassGroup({ cornerRadius: 18, darkOverlay: this.darkOverlay }) {
+          Column() {
+            Row({ space: 10 }) {
+              SymbolGlyph(section.icon)
+                .fontSize(18)
+                .fontColor([this.palette.accent])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
 
-                Text(section.title)
-                  .fontSize(14.5)
-                  .fontWeight(600)
-                  .fontColor(this.palette.label)
-                  .layoutWeight(1)
+              Text(section.title)
+                .fontSize(14.5)
+                .fontWeight(600)
+                .fontColor(this.palette.label)
+                .layoutWeight(1)
 
-                if (section.badge !== undefined && section.badge.length > 0) {
-                  StatusBadge({
-                    text: section.badge,
-                    tone: 'online',
-                    compact: true,
-                    showDot: false,
-                    darkOverlay: this.darkOverlay,
-                  })
-                }
+              if (section.badge !== undefined && section.badge.length > 0) {
+                StatusBadge({
+                  text: section.badge,
+                  tone: 'online',
+                  compact: true,
+                  showDot: false,
+                  darkOverlay: this.darkOverlay,
+                })
               }
-              .width('100%')
-              .padding({ left: 14, right: 14, top: 12, bottom: 10 })
-              .alignItems(VerticalAlign.Center)
-
-              HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: this.darkOverlay })
-
-              ForEach(section.items, (row: GuideRowItem, idx: number) => {
-                Column() {
-                  if (idx > 0) {
-                    HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: this.darkOverlay })
-                  }
-                  Column({ space: 2 }) {
-                    Text(row.action)
-                      .fontSize(13.5)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(this.palette.label)
-                    Text(row.detail)
-                      .fontSize(12)
-                      .fontColor(this.palette.label2)
-                      .lineHeight(17)
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .width('100%')
-                  .padding({ left: 14, right: 14, top: 9, bottom: 9 })
-                }
-                .width('100%')
-              }, (row: GuideRowItem, idx: number) => `${idx}_${row.action}`)
             }
             .width('100%')
-          }
-        }, (section: GuideSection) => section.title)
+            .padding({ left: 14, right: 14, top: 12, bottom: 10 })
+            .alignItems(VerticalAlign.Center)
 
-        Row() {
-          LiquidRowPillButton({
-            text: this.strings.isEn ? 'Replay interactive tutorials' : '重看新手引导教程',
-            primary: false,
-            darkOverlay: this.darkOverlay,
-            onAction: () => this.onReplayTutorials(),
-            onHaptic: () => this.onHaptic(),
-          })
+            HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: this.darkOverlay })
+
+            ForEach(section.items, (row: GuideRowItem, idx: number) => {
+              Column() {
+                if (idx > 0) {
+                  HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: this.darkOverlay })
+                }
+                Column({ space: 2 }) {
+                  Text(row.action)
+                    .fontSize(13.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.palette.label)
+                  Text(row.detail)
+                    .fontSize(12)
+                    .fontColor(this.palette.label2)
+                    .lineHeight(17)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+              }
+              .width('100%')
+            }, (row: GuideRowItem, idx: number) => `${idx}_${row.action}`)
+          }
+          .width('100%')
         }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-        .padding({ top: 4, bottom: 8 })
+      }, (section: GuideSection) => section.title)
+
+      Row() {
+        LiquidRowPillButton({
+          text: this.strings.isEn ? 'Replay interactive tutorials' : '重看新手引导教程',
+          primary: false,
+          darkOverlay: this.darkOverlay,
+          onAction: () => this.onReplayTutorials(),
+          onHaptic: () => this.onHaptic(),
+        })
       }
       .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 4, bottom: 8 })
     }
     .width('100%')
-    .scrollBar(BarState.Off)
   }
 }

@@ -270,8 +270,18 @@ export struct StatsHudBadge {
   }
 
   @Computed
+  get rawPath(): string {
+    return (this.pathOverride.length > 0 ? this.pathOverride : this.stats.pathKind).toLowerCase();
+  }
+
+  @Computed
+  get isVpnDegraded(): boolean {
+    return this.vpnDegraded && (this.rawPath === 'public' || (this.rawPath === 'relay' && this.stats.rttMs >= 150));
+  }
+
+  @Computed
   get pathLabel(): string {
-    const raw: string = (this.pathOverride.length > 0 ? this.pathOverride : this.stats.pathKind).toLowerCase();
+    const raw: string = this.rawPath;
     const s: RcStrings = this.strings;
     if (raw === 'lan' || raw === 'lan_direct') {
       return s.statusLanDirect;
@@ -287,7 +297,7 @@ export struct StatsHudBadge {
 
   build() {
     if (this.visible) {
-      Column({ space: 4 }) {
+      Column() {
         FloatingGlass({
           cornerRadius: RcRadii.pill,
           darkOverlay: true,
@@ -341,54 +351,19 @@ export struct StatsHudBadge {
                 .fontColor(DarkRcPalette.label2)
                 .maxLines(1)
             }
+            if (this.isVpnDegraded) {
+              Text('· VPN')
+                .fontSize(10.5)
+                .fontColor(DarkRcPalette.warnText)
+                .maxLines(1)
+            }
           }
           .padding({ left: 10, right: 10, top: 5, bottom: 5 })
           .alignItems(VerticalAlign.Center)
         }
-
-        if (this.vpnDegraded) {
-          Text(this.strings.fsVpnDegradeHint)
-            .fontSize(10.5)
-            .fontColor(DarkRcPalette.warnText)
-            .backgroundColor('#CC1A1405')
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .borderRadius(8)
-            .maxLines(2)
-        }
       }
       .alignItems(HorizontalAlign.Start)
-      .hitTestBehavior(HitTestMode.None)
-    }
-  }
-}
-
-/**
- * Non-interactive floating zoom scale indicator pill shown briefly while zooming.
- */
-@ComponentV2
-export struct FullscreenZoomPill {
-  @Param visible: boolean = false;
-  @Param zoomScale: number = 1;
-  @Param backdrop: GlassBackdrop | undefined = undefined;
-
-  build() {
-    if (this.visible && this.zoomScale > 1.01) {
-      Stack() {
-        FloatingGlass({
-          cornerRadius: RcRadii.pill,
-          darkOverlay: true,
-          elevation: 8,
-          backdrop: this.backdrop,
-        }) {
-          Text(`${this.zoomScale.toFixed(1)}×`)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label)
-            .fontFamily('monospace')
-            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-            .maxLines(1)
-        }
-      }
+      .margin({ top: this.env.safeTop + 8, left: this.env.safeLeft + 8, right: this.env.safeRight + 8 })
       .hitTestBehavior(HitTestMode.None)
     }
   }
@@ -400,7 +375,6 @@ export struct FullscreenZoomPill {
  * - Disconnected / Error reconnect overlay
  * - No-Display virtual display prompt (`NoDisplayHintContent`)
  * - Remote host locked vault-unlock banner
- * - Privacy Screen active subtle status pill (non-interactive)
  */
 @ComponentV2
 export struct FullscreenStatusOverlay {
@@ -411,7 +385,6 @@ export struct FullscreenStatusOverlay {
   @Param vdriverStatus: number = 0;
   @Param vdriverError: string = '';
   @Param hostMac: boolean = false;
-  @Param privacyActive: boolean = false;
   @Param hostLocked: boolean = false;
   @Param canUnlock: boolean = false;
   @Param canVaultUnlock: boolean = false;
@@ -424,6 +397,7 @@ export struct FullscreenStatusOverlay {
   @Event onCreateVirtualDisplay: () => void = () => {};
   @Event onUnlockWithVault: () => void = () => {};
   @Event onOpenUnlockDialog: () => void = () => {};
+  @Event onDismissLockBanner: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   private readonly env: WindowEnvStore = windowEnv;
@@ -445,37 +419,6 @@ export struct FullscreenStatusOverlay {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // Privacy screen active subtle non-blocking pill at bottom-center
-      if (!this.hideBottomBanners && this.privacyActive && this.phase === SessionPhase.Connected && !this.noDisplay) {
-        Stack({ alignContent: Alignment.Bottom }) {
-          FloatingGlass({
-            cornerRadius: RcRadii.pill,
-            darkOverlay: true,
-            elevation: 6,
-            backdrop: this.backdrop,
-          }) {
-            Row({ space: 6 }) {
-              SymbolGlyph(RcSymbols.EYE_SLASH)
-                .fontSize(13)
-                .fontColor([DarkRcPalette.greenText])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-
-              Text(this.strings.privacyActive)
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(DarkRcPalette.label)
-                .maxLines(1)
-            }
-            .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-            .alignItems(VerticalAlign.Center)
-          }
-        }
-        .width('100%')
-        .height('100%')
-        .padding({ bottom: this.env.safeBottom + 14 })
-        .hitTestBehavior(HitTestMode.None)
-      }
-
       // Remote host locked unlock banner (non-blocking so passwordless screensavers can be tapped directly)
       if (!this.hideBottomBanners && this.hostLocked && this.canUnlock && this.phase === SessionPhase.Connected && !this.noDisplay) {
         Stack({ alignContent: Alignment.Bottom }) {
@@ -512,6 +455,16 @@ export struct FullscreenStatusOverlay {
                 },
                 onHaptic: () => this.onHaptic(),
               })
+
+              Button('✕', { type: ButtonType.Circle })
+                .width(30)
+                .height(30)
+                .padding(0)
+                .fontSize(14)
+                .fontColor(DarkRcPalette.label2)
+                .backgroundColor(DarkRcPalette.bgField)
+                .accessibilityText(this.strings.close)
+                .onClick((): void => this.onDismissLockBanner())
             }
             .padding({ left: 14, right: 12, top: 8, bottom: 8 })
             .alignItems(VerticalAlign.Center)
@@ -519,7 +472,7 @@ export struct FullscreenStatusOverlay {
         }
         .width('100%')
         .height('100%')
-        .padding({ bottom: this.env.safeBottom + (this.privacyActive ? 54 : 18) })
+        .padding({ bottom: this.env.safeBottom + 18 })
         .hitTestBehavior(HitTestMode.None)
       }
 

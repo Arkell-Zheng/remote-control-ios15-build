@@ -6,6 +6,8 @@ import { vibrator } from '@kit.SensorServiceKit';
 import {
   AppLayer,
   FeedbackPrefs,
+  GDRIVER_FAILED,
+  GDRIVER_INSTALLING,
   HapticLevel,
   HINT_MAC_PERMISSION,
   HINT_NO_DISPLAY,
@@ -65,7 +67,6 @@ import {
 import {
   FullscreenStatusOverlay,
   FullscreenTapRippleOverlay,
-  FullscreenZoomPill,
   StatsHudBadge,
   TapRippleEvent,
   VirtualPanJoystick,
@@ -103,14 +104,13 @@ import { DarkRcPalette, RcRadii } from './Theme';
 import { imeDismissDelayMs, ThreeFingerKeyboardAction } from './ThreeFingerKeyboardLogic';
 import { ActiveMotorOwner, VirtualGamepadHaptics } from './TouchHaptics';
 import { VideoSurface } from './VideoSurface';
-import { VirtualGamepadOverlay } from './VirtualGamepadOverlay';
+import { GamepadDriverBanner, VirtualGamepadOverlay } from './VirtualGamepadOverlay';
 import { VirtualKbmEditor } from './VirtualKbmEditor';
 import { VirtualKbmOverlay } from './VirtualKbmOverlay';
 
 const API_LEVEL_KEYBOARD_AVOID_NONE: number = 14;
 const IME_LIFT_DURATION_MS: number = 200;
 const IME_VIEWPORT_MARGIN_VP: number = 28;
-const ZOOM_PILL_HIDE_DELAY_MS: number = 1500;
 const TAP_RIPPLE_LIFETIME_MS: number = 420;
 const MORPH_DRAFT_INPUT_ID: string = 'rc_v2_morph_draft_input';
 
@@ -298,7 +298,7 @@ class TimerBackedKbmScheduler implements KbmTimerScheduler {
  * - Layer 2 (Input/Gestures): `FullscreenGestures` sibling handling touch, pen, multi-touch,
  *   external mouse, wheel, hardware keys, 3-finger keyboard toggle, and inertia.
  * - Layer 3 (Overlays & HUD): `CursorOverlay`, `FullscreenTapRippleOverlay`, `StatsHudBadge`,
- *   `FullscreenZoomPill`, `VirtualPanJoystick`, `VirtualScrollWheel`, `VirtualGamepadOverlay`,
+ *   `VirtualPanJoystick`, `VirtualScrollWheel`, `VirtualGamepadOverlay`,
  *   `VirtualKbmOverlay` / `VirtualKbmEditor`, `RemoteDirectImeSink` + `RemoteKeyBar` +
  *   `MorphKeyboardBar`, `FullscreenToolbar` (standalone rotate button), `FullscreenStatusOverlay`,
  *   `FullscreenControlCenter`, KBM risk notice dialog, and onboarding tutorials.
@@ -331,7 +331,6 @@ export struct FullscreenScreen {
   @Local private imeLiftY: number = 0;
   @Local private imeHeightVp: number = 0;
   @Local private keyboardAvoidNoneActive: boolean = false;
-  @Local private zoomPillVisible: boolean = false;
 
   // Cursor & touch feedback state
   @Local private cursorNormX: number = 0.5;
@@ -349,6 +348,7 @@ export struct FullscreenScreen {
 
   // Toolbar, Control Center, Keyboard & IME state
   @Local private menuExpanded: boolean = false;
+  @Local private lockBannerDismissed: boolean = false;
   @Local private controlCenterInitialPage: ControlCenterPage = ControlCenterPage.Root;
   @Local private capsuleDimTrigger: number = 0;
   @Local private edgeAutoHide: boolean = true;
@@ -362,7 +362,6 @@ export struct FullscreenScreen {
   @Local private directImeShowToken: number = 0;
   @Local private draftText: string = MORPH_DRAFT_SENTINEL;
   @Local private draftFocused: boolean = false;
-  @Local private morphDragging: boolean = false;
   @Local private morphOrder: string[] = [];
   @Local private morphCustomKeys: MorphShortcutDef[] = [];
   @Local private morphWidthPct: number = DEFAULT_MORPH_WIDTH_PCT;
@@ -402,7 +401,6 @@ export struct FullscreenScreen {
   private userAdjustedViewport: boolean = false;
   private autoFocusedHwnd: number = 0;
   private morphBarRect: MorphRect | null = null;
-  private zoomPillTimer: number = -1;
   private ripplePruneTimer: number = -1;
   private wheelDragStartWinX: number = 0;
   private wheelDragStartWinY: number = 0;
@@ -560,6 +558,7 @@ export struct FullscreenScreen {
   @Computed
   get showPanJoystick(): boolean {
     return this.store.feedbackPrefs.showPanWheel &&
+      this.store.touchMode === TouchMode.Trackpad &&
       this.zoomScale > 1.02 &&
       this.isConnected &&
       !this.store.virtualGamepadOpen &&
@@ -570,6 +569,7 @@ export struct FullscreenScreen {
   @Computed
   get showScrollWheel(): boolean {
     return this.store.feedbackPrefs.showScrollWheel &&
+      !(this.store.touchMode === TouchMode.Direct && this.store.nativeMultiTouch && this.store.hostSupportsMultiTouch) &&
       this.isConnected &&
       !this.store.virtualGamepadOpen &&
       !this.store.virtualKbmOpen &&
@@ -657,9 +657,20 @@ export struct FullscreenScreen {
     this.maybeAutoFocusActiveWindow();
   }
 
+  @Computed
+  get lockBannerDeviceId(): string | null {
+    return this.store.activeDevice?.id ?? null;
+  }
+
+  @Monitor('lockBannerDeviceId')
+  onLockBannerDeviceChanged(): void {
+    this.lockBannerDismissed = false;
+  }
+
   @Monitor('store.remoteLocked')
   onRemoteLockedChanged(): void {
-    if (!this.store.remoteLocked && (this.unlockDialogOpen || this.unlockPassword.length > 0)) {
+    if (!this.store.remoteLocked) {
+      this.lockBannerDismissed = false;
       this.unlockPassword = '';
       this.unlockDialogOpen = false;
     }
@@ -671,6 +682,8 @@ export struct FullscreenScreen {
       this.unlockPassword = '';
       this.unlockDialogOpen = false;
       this.releaseAllInputs();
+    } else {
+      this.gesturesController.requestDesktopFocus();
     }
   }
 
@@ -888,10 +901,6 @@ export struct FullscreenScreen {
   }
 
   private clearTimers(): void {
-    if (this.zoomPillTimer !== -1) {
-      clearTimeout(this.zoomPillTimer);
-      this.zoomPillTimer = -1;
-    }
     if (this.ripplePruneTimer !== -1) {
       clearTimeout(this.ripplePruneTimer);
       this.ripplePruneTimer = -1;
@@ -1095,7 +1104,7 @@ export struct FullscreenScreen {
     this.playHaptic(this.store.feedbackPrefs.keyboardWheelHaptic);
   }
 
-  private updateViewport(nextZoom: number, nextPanX: number, nextPanY: number, showPill: boolean = true): void {
+  private updateViewport(nextZoom: number, nextPanX: number, nextPanY: number): void {
     const clampedZoom = Math.max(1, Math.min(6, nextZoom));
     const clamped = clampPanOffset(
       nextPanX,
@@ -1106,13 +1115,9 @@ export struct FullscreenScreen {
       this.store.streamMeta.width,
       this.store.streamMeta.height,
     );
-    const zoomChanged = Math.abs(clampedZoom - this.zoomScale) > 0.005;
     this.zoomScale = clampedZoom;
     this.panX = clamped[0];
     this.panY = clamped[1];
-    if (showPill && (zoomChanged || clampedZoom > 1.01)) {
-      this.flashZoomPill();
-    }
     this.recomputeImeLift();
   }
 
@@ -1126,23 +1131,7 @@ export struct FullscreenScreen {
         this.panY = 0;
       },
     );
-    this.zoomPillVisible = false;
-    if (this.zoomPillTimer !== -1) {
-      clearTimeout(this.zoomPillTimer);
-      this.zoomPillTimer = -1;
-    }
     this.recomputeImeLift();
-  }
-
-  private flashZoomPill(): void {
-    this.zoomPillVisible = true;
-    if (this.zoomPillTimer !== -1) {
-      clearTimeout(this.zoomPillTimer);
-    }
-    this.zoomPillTimer = setTimeout((): void => {
-      this.zoomPillTimer = -1;
-      this.zoomPillVisible = false;
-    }, ZOOM_PILL_HIDE_DELAY_MS);
   }
 
   private maybeAutoFocusActiveWindow(): void {
@@ -1227,6 +1216,27 @@ export struct FullscreenScreen {
         this.imeLiftY = nextLift;
       },
     );
+  }
+
+  private handleDesktopKey(event: KeyEvent): boolean {
+    const direct = this.morphImeMode === MorphImeMode.Direct && !this.pcKeyboardOpen;
+    if (!this.isConnected || this.isSheetCoveringDesktop || this.draftFocused || (!direct && this.isImeActive)) {
+      return false;
+    }
+    const gamepad = this.store.getGamepadController();
+    if (gamepad !== null && gamepad.onArkKeyEvent(event, event.deviceId)) {
+      return true;
+    }
+    const sent = handleRemoteHardwareKeyEvent(event, true, false, (scan: number, down: boolean): void => {
+      this.store.sendKey(scan, down);
+    });
+    if (sent && direct && event.type === KeyType.Up) {
+      this.autoIme.manual();
+      this.morphImeMode = MorphImeMode.None;
+      this.imeHeightVp = 0;
+      this.recomputeImeLift();
+    }
+    return sent;
   }
 
   private openInputBar(mode: MorphImeMode): void {
@@ -1343,6 +1353,14 @@ export struct FullscreenScreen {
       const cutoff = Date.now();
       this.ripples = this.ripples.filter((r: TapRippleEvent): boolean => cutoff - r.createdMs < TAP_RIPPLE_LIFETIME_MS);
     }, TAP_RIPPLE_LIFETIME_MS + 40);
+  }
+
+  private setGamepadTouchClaim(id: number, claimed: boolean): void {
+    if (claimed) {
+      this.claimedGamepadTouchIds.add(id);
+    } else {
+      this.claimedGamepadTouchIds.delete(id);
+    }
   }
 
   private resetVirtualGamepadState(): void {
@@ -1825,7 +1843,7 @@ export struct FullscreenScreen {
           return this.canProbeAutoIme() ? this.autoIme.interaction : null;
         },
         onViewportChange: (zoom: number, px: number, py: number): void => {
-          this.updateViewport(zoom, px, py, true);
+          this.updateViewport(zoom, px, py);
         },
         onCursorNormChange: (nx: number, ny: number): void => {
           this.cursorNormX = nx;
@@ -1951,20 +1969,7 @@ export struct FullscreenScreen {
         onTriggerRipple: (pos: Offset, isRight: boolean): void => {
           this.triggerRipple(pos, isRight);
         },
-        onHardwareKeyEvent: (event: KeyEvent): void => {
-          const gamepad = this.store.getGamepadController();
-          if (gamepad !== null && gamepad.onArkKeyEvent(event, event.deviceId)) {
-            return;
-          }
-          handleRemoteHardwareKeyEvent(
-            event,
-            true,
-            this.draftFocused || this.morphImeMode === MorphImeMode.Direct,
-            (scan: number, down: boolean): void => {
-              this.store.sendKey(scan, down);
-            },
-          );
-        },
+        onHardwareKeyEvent: (event: KeyEvent): boolean => this.handleDesktopKey(event),
         onReleaseAllKeys: (): void => {
           if (this.modMachine !== null) {
             this.modMachine.releaseAll();
@@ -1975,8 +1980,9 @@ export struct FullscreenScreen {
         onContainerSizeChange: (size: IntSize): void => {
           this.containerWidth = size.width;
           this.containerHeight = size.height;
+          this.clampWheelOffset(this.wheelOffsetX, this.wheelOffsetY);
           this.loadGamepadLayout(size.height >= size.width);
-          this.updateViewport(this.zoomScale, this.panX, this.panY, false);
+          this.updateViewport(this.zoomScale, this.panX, this.panY);
           this.maybeAutoFocusActiveWindow();
           this.syncKbmRuntime();
         },
@@ -2018,12 +2024,6 @@ export struct FullscreenScreen {
         backdrop: this.activeBackdrop,
       })
 
-      FullscreenZoomPill({
-        visible: this.zoomPillVisible,
-        zoomScale: this.zoomScale,
-        backdrop: this.activeBackdrop,
-      })
-
       if (this.showPanJoystick) {
         Stack({ alignContent: Alignment.BottomStart }) {
           VirtualPanJoystick({
@@ -2040,7 +2040,7 @@ export struct FullscreenScreen {
                 this.userAdjustedViewport = true;
                 const prevPanX = this.panX;
                 const prevPanY = this.panY;
-                this.updateViewport(this.zoomScale, prevPanX + dx, prevPanY + dy, false);
+                this.updateViewport(this.zoomScale, prevPanX + dx, prevPanY + dy);
                 if (this.store.touchMode === TouchMode.Trackpad) {
                   const actualDx = this.panX - prevPanX;
                   const actualDy = this.panY - prevPanY;
@@ -2141,9 +2141,6 @@ export struct FullscreenScreen {
         VirtualGamepadOverlay({
           layout: this.gamepadLayout,
           editing: this.gamepadEditing,
-          driverStatus: this.store.gamepadDriverStatus,
-          driverError: this.store.gamepadDriverError,
-          physicalCount: this.store.physicalGamepadCount,
           backdrop: this.activeBackdrop,
           onButton: (mask: number, pressed: boolean): void => {
             if (pressed) {
@@ -2177,19 +2174,10 @@ export struct FullscreenScreen {
           onExitEdit: (): void => {
             this.gamepadEditing = false;
           },
-          onInstallDriver: (): void => {
-            this.store.installGamepadDriver();
-          },
           onHaptic: (level: HapticLevel): void => {
             this.playHaptic(level);
           },
-          onClaimTouch: (id: number, claimed: boolean): void => {
-            if (claimed) {
-              this.claimedGamepadTouchIds.add(id);
-            } else {
-              this.claimedGamepadTouchIds.delete(id);
-            }
-          },
+          onClaimTouch: (id: number, claimed: boolean): void => this.setGamepadTouchClaim(id, claimed),
         })
       }
 
@@ -2268,6 +2256,7 @@ export struct FullscreenScreen {
         modifierActive: this.hasActiveModifiers,
         showToken: this.directImeShowToken,
         hostWindow: this.hostWindow,
+        onHardwareKeyEvent: (event: KeyEvent): boolean => this.handleDesktopKey(event),
         onCommitText: (text: string, withEnter: boolean): void => {
           this.sendDraftToRemote(text, withEnter, false);
         },
@@ -2399,7 +2388,6 @@ export struct FullscreenScreen {
             draftText: this.draftText,
             imeMode: this.morphImeMode,
             pcKeyboardOpen: this.pcKeyboardOpen,
-            dragging: this.morphDragging,
             shortcutOrder: this.morphOrder,
             customKeys: this.morphCustomKeys,
             modStates: this.modStates,
@@ -2581,7 +2569,27 @@ export struct FullscreenScreen {
         })
       }
 
-      // Status / privacy / lock / reconnect overlay
+      if (!this.menuExpanded && !this.gamepadEditing && !this.store.hostMac && !this.store.gamepadDriverBannerDismissed &&
+        (this.store.virtualGamepadOpen || this.store.physicalGamepadCount > 0 ||
+          this.store.gamepadDriverStatus === GDRIVER_INSTALLING || this.store.gamepadDriverStatus === GDRIVER_FAILED)) {
+        Row() {
+          GamepadDriverBanner({
+            status: this.store.gamepadDriverStatus,
+            errorMsg: this.store.gamepadDriverError,
+            backdrop: this.activeBackdrop,
+            onInstall: (): void => this.store.installGamepadDriver(),
+            onDismiss: (): void => this.store.dismissGamepadDriverBanner(),
+            onHaptic: (): void => this.playHaptic(HapticLevel.LIGHT),
+            onClaimTouch: (id: number, claimed: boolean): void => this.setGamepadTouchClaim(id, claimed),
+          })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .margin({ top: this.env.safeTop + 60 })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      // Status / lock / reconnect overlay
       FullscreenStatusOverlay({
         phase: this.store.sessionPhase,
         errorMessage: this.store.sessionMessage,
@@ -2590,8 +2598,7 @@ export struct FullscreenScreen {
         vdriverStatus: this.store.vdriverStatus,
         vdriverError: this.store.vdriverError,
         hostMac: this.store.hostMac,
-        privacyActive: this.store.privacyScreen,
-        hostLocked: this.store.remoteLocked,
+        hostLocked: this.store.remoteLocked && !this.lockBannerDismissed,
         canUnlock: this.store.remoteCanUnlock,
         canVaultUnlock: this.store.remoteCanUnlock &&
           this.store.activeDevice !== null &&
@@ -2612,6 +2619,7 @@ export struct FullscreenScreen {
         onCreateVirtualDisplay: (): void => {
           this.store.openCreateDisplay(true);
         },
+        onDismissLockBanner: (): void => { this.lockBannerDismissed = true; },
         onUnlockWithVault: (): void => {
           if (this.store.activeDevice !== null) {
             this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
@@ -2911,5 +2919,11 @@ export struct FullscreenScreen {
     .width('100%')
     .height('100%')
     .backgroundColor('#FF000000')
+    .onAppear((): void => {
+      // The gesture controller is bound by the child, after this screen's aboutToAppear.
+      if (this.isConnected) {
+        this.gesturesController.requestDesktopFocus();
+      }
+    })
   }
 }

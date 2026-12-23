@@ -41,6 +41,7 @@ import {
   kbmControlTypeName,
   kbmEditorControlLabel,
   KbmEditorState,
+  PILL_SNAP_MARGIN_DP,
   resolveKbmPillOffsetPx,
   snapAndNormalizeKbmPillPos,
   toggleBindingModifier,
@@ -48,6 +49,7 @@ import {
 
 const PILL_WIDTH_VP: number = 96;
 const PILL_HEIGHT_VP: number = 32;
+const PILL_PORTRAIT_DEFAULT_TOP_Y_VP: number = 58;
 
 const CONTROL_TYPES_TO_ADD: ReadonlyArray<KbmControlType> = [
   KbmControlType.KEY,
@@ -209,155 +211,155 @@ struct KbmBindingSheet {
           backdrop: this.backdrop ?? undefined,
         }) {
           Column({ space: 10 }) {
-            // Header
-            Row({ space: 8 }) {
-              Text(
-                this.isWheel
-                  ? `${this.kbmStrings.typeWheel} (${this.activeSectorIdx + 1}/6)`
-                  : this.kbmStrings.propBind,
-              )
-                .fontSize(14)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(DarkRcPalette.label)
-                .layoutWeight(1)
-
-              Text(
-                this.currentBinding !== null && !this.currentBinding.isEmpty()
-                  ? this.currentBinding.displayText()
-                  : this.kbmStrings.pickerNoKey,
-              )
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FF5AC8FA')
-
-              LiquidRowPillButton({
-                text: this.kbmStrings.pickerClear,
-                darkOverlay: true,
-                onAction: (): void => {
-                  this.setCurrentBinding(null);
-                  this.armedModifiers = [];
-                },
-                onHaptic: (): void => this.onHaptic(),
-              })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            // Wheel 6-sector selector
-            if (this.isWheel) {
-              Row({ space: 4 }) {
-                ForEach(
-                  [0, 1, 2, 3, 4, 5],
-                  (idx: number): void => {
-                    Stack({ alignContent: Alignment.Center }) {
-                      Text(
-                        this.draftSectors[idx] !== null && !this.draftSectors[idx]!.isEmpty()
-                          ? this.draftSectors[idx]!.compactDisplayText()
-                          : `${idx + 1}`,
-                      )
-                        .fontSize(10)
-                        .fontWeight(this.activeSectorIdx === idx ? FontWeight.Bold : FontWeight.Medium)
-                        .fontColor(this.activeSectorIdx === idx ? '#FF141519' : DarkRcPalette.label)
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    }
+            Scroll() {
+              Column({ space: 10 }) {
+                // Header
+                Row({ space: 8 }) {
+                  Text(
+                    this.isWheel
+                      ? `${this.kbmStrings.typeWheel} (${this.activeSectorIdx + 1}/6)`
+                      : this.kbmStrings.propBind,
+                  )
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(DarkRcPalette.label)
                     .layoutWeight(1)
-                    .height(30)
-                    .borderRadius(RcRadii.pill)
-                    .backgroundColor(
-                      this.activeSectorIdx === idx ? '#F2FFFFFF' : DarkRcPalette.bgGrouped,
-                    )
-                    .onClick((): void => {
-                      this.onHaptic();
-                      this.activeSectorIdx = idx;
-                      this.syncArmedFrom(this.draftSectors[idx]);
-                    })
-                  },
-                  (idx: number): string => `sec_${idx}`,
-                )
-              }
-              .width('100%')
-            }
 
-            // Modifier arming strip
-            Row({ space: 6 }) {
-              ForEach(
-                KbmKeyCatalog.modifierIds as string[],
-                (modId: string): void => {
+                  Text(
+                    this.currentBinding !== null && !this.currentBinding.isEmpty()
+                      ? this.currentBinding.displayText()
+                      : this.kbmStrings.pickerNoKey,
+                  )
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#FF5AC8FA')
+
+                  LiquidRowPillButton({
+                    text: this.kbmStrings.pickerClear,
+                    darkOverlay: true,
+                    onAction: (): void => {
+                      this.setCurrentBinding(null);
+                      this.armedModifiers = [];
+                    },
+                    onHaptic: (): void => this.onHaptic(),
+                  })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+
+                // Wheel 6-sector selector
+                if (this.isWheel) {
+                  Row({ space: 4 }) {
+                    ForEach(
+                      [0, 1, 2, 3, 4, 5],
+                      (idx: number): void => {
+                        Stack({ alignContent: Alignment.Center }) {
+                          Text(
+                            this.draftSectors[idx] !== null && !this.draftSectors[idx]!.isEmpty()
+                              ? this.draftSectors[idx]!.compactDisplayText()
+                              : `${idx + 1}`,
+                          )
+                            .fontSize(10)
+                            .fontWeight(this.activeSectorIdx === idx ? FontWeight.Bold : FontWeight.Medium)
+                            .fontColor(this.activeSectorIdx === idx ? '#FF141519' : DarkRcPalette.label)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                        .layoutWeight(1)
+                        .height(30)
+                        .borderRadius(RcRadii.pill)
+                        .backgroundColor(
+                          this.activeSectorIdx === idx ? '#F2FFFFFF' : DarkRcPalette.bgGrouped,
+                        )
+                        .onClick((): void => {
+                          this.onHaptic();
+                          this.activeSectorIdx = idx;
+                          this.syncArmedFrom(this.draftSectors[idx]);
+                        })
+                      },
+                      (idx: number): string => `sec_${idx}`,
+                    )
+                  }
+                  .width('100%')
+                }
+
+                // Modifier arming strip
+                Row({ space: 6 }) {
+                  ForEach(
+                    KbmKeyCatalog.modifierIds as string[],
+                    (modId: string): void => {
+                      Stack({ alignContent: Alignment.Center }) {
+                        Text(modId)
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(this.armedModifiers.includes(modId) ? '#FF141519' : DarkRcPalette.label)
+                      }
+                      .layoutWeight(1)
+                      .height(28)
+                      .borderRadius(RcRadii.pill)
+                      .backgroundColor(
+                        this.armedModifiers.includes(modId) ? '#FF5AC8FA' : DarkRcPalette.bgGrouped,
+                      )
+                      .onClick((): void => this.onTapModifier(modId))
+                    },
+                    (modId: string): string => modId,
+                  )
+                }
+                .width('100%')
+
+                // Custom label field
+                TextInput({ text: this.labelText, placeholder: this.kbmStrings.pickerLabelPlaceholder })
+                  .maxLength(KBM_MAX_LABEL_LEN)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(DarkRcPalette.label)
+                  .placeholderColor(DarkRcPalette.label3)
+                  .backgroundColor(DarkRcPalette.bgField)
+                  .borderRadius(RcRadii.chip)
+                  .onChange((val: string): void => {
+                    this.labelText = val;
+                    const cur = this.currentBinding;
+                    if (cur !== null) {
+                      this.setCurrentBinding(cur.copy({ label: val }));
+                    }
+                  })
+
+                // Picker mode tabs (Common vs Full keyboard)
+                Row({ space: 4 }) {
                   Stack({ alignContent: Alignment.Center }) {
-                    Text(modId)
+                    Text(this.kbmStrings.pickerTabCommon)
                       .fontSize(11)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(this.armedModifiers.includes(modId) ? '#FF141519' : DarkRcPalette.label)
+                      .fontWeight(this.pickerTab === 0 ? FontWeight.Bold : FontWeight.Medium)
+                      .fontColor(this.pickerTab === 0 ? '#FF141519' : DarkRcPalette.label)
                   }
                   .layoutWeight(1)
                   .height(28)
                   .borderRadius(RcRadii.pill)
-                  .backgroundColor(
-                    this.armedModifiers.includes(modId) ? '#FF5AC8FA' : DarkRcPalette.bgGrouped,
-                  )
-                  .onClick((): void => this.onTapModifier(modId))
-                },
-                (modId: string): string => modId,
-              )
-            }
-            .width('100%')
+                  .backgroundColor(this.pickerTab === 0 ? '#F2FFFFFF' : Color.Transparent)
+                  .onClick((): void => {
+                    this.pickerTab = 0;
+                  })
 
-            // Custom label field
-            TextInput({ text: this.labelText, placeholder: this.kbmStrings.pickerLabelPlaceholder })
-              .maxLength(KBM_MAX_LABEL_LEN)
-              .height(34)
-              .fontSize(12)
-              .fontColor(DarkRcPalette.label)
-              .placeholderColor(DarkRcPalette.label3)
-              .backgroundColor(DarkRcPalette.bgField)
-              .borderRadius(RcRadii.chip)
-              .onChange((val: string): void => {
-                this.labelText = val;
-                const cur = this.currentBinding;
-                if (cur !== null) {
-                  this.setCurrentBinding(cur.copy({ label: val }));
+                  Stack({ alignContent: Alignment.Center }) {
+                    Text(this.kbmStrings.pickerTabFull)
+                      .fontSize(11)
+                      .fontWeight(this.pickerTab === 1 ? FontWeight.Bold : FontWeight.Medium)
+                      .fontColor(this.pickerTab === 1 ? '#FF141519' : DarkRcPalette.label)
+                  }
+                  .layoutWeight(1)
+                  .height(28)
+                  .borderRadius(RcRadii.pill)
+                  .backgroundColor(this.pickerTab === 1 ? '#F2FFFFFF' : Color.Transparent)
+                  .onClick((): void => {
+                    this.pickerTab = 1;
+                  })
                 }
-              })
+                .width('100%')
+                .padding(3)
+                .borderRadius(RcRadii.pill)
+                .backgroundColor(DarkRcPalette.segTrack)
 
-            // Picker mode tabs (Common vs Full keyboard)
-            Row({ space: 4 }) {
-              Stack({ alignContent: Alignment.Center }) {
-                Text(this.kbmStrings.pickerTabCommon)
-                  .fontSize(11)
-                  .fontWeight(this.pickerTab === 0 ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.pickerTab === 0 ? '#FF141519' : DarkRcPalette.label)
-              }
-              .layoutWeight(1)
-              .height(28)
-              .borderRadius(RcRadii.pill)
-              .backgroundColor(this.pickerTab === 0 ? '#F2FFFFFF' : Color.Transparent)
-              .onClick((): void => {
-                this.pickerTab = 0;
-              })
-
-              Stack({ alignContent: Alignment.Center }) {
-                Text(this.kbmStrings.pickerTabFull)
-                  .fontSize(11)
-                  .fontWeight(this.pickerTab === 1 ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.pickerTab === 1 ? '#FF141519' : DarkRcPalette.label)
-              }
-              .layoutWeight(1)
-              .height(28)
-              .borderRadius(RcRadii.pill)
-              .backgroundColor(this.pickerTab === 1 ? '#F2FFFFFF' : Color.Transparent)
-              .onClick((): void => {
-                this.pickerTab = 1;
-              })
-            }
-            .width('100%')
-            .padding(3)
-            .borderRadius(RcRadii.pill)
-            .backgroundColor(DarkRcPalette.segTrack)
-
-            // Key & Mouse Picker content
-            Scroll() {
-              Column({ space: 8 }) {
+                // Key & Mouse Picker content
                 if (this.pickerTab === 0) {
                   // Mouse actions
                   Row({ space: 6 }) {
@@ -450,7 +452,7 @@ struct KbmBindingSheet {
               }
               .width('100%')
             }
-            .constraintSize({ maxHeight: 200 })
+            .flexShrink(1)
             .scrollBar(BarState.Off)
 
             HairlineDivider({ darkOverlay: true })
@@ -480,11 +482,12 @@ struct KbmBindingSheet {
             }
             .width('100%')
           }
+          .constraintSize({ maxHeight: '100%' })
           .padding(14)
         }
       }
       .width('94%')
-      .constraintSize({ maxWidth: 520 })
+      .constraintSize({ maxWidth: 520, maxHeight: '94%' })
     }
     .width('100%')
     .height('100%')
@@ -578,6 +581,8 @@ export struct VirtualKbmEditor {
       this.innerH,
       PILL_WIDTH_VP,
       PILL_HEIGHT_VP,
+      PILL_SNAP_MARGIN_DP,
+      this.editingPortrait ? PILL_PORTRAIT_DEFAULT_TOP_Y_VP : PILL_SNAP_MARGIN_DP,
     );
   }
 
@@ -596,43 +601,49 @@ export struct VirtualKbmEditor {
         backdrop: this.backdrop ?? undefined,
       }) {
         Row({ space: 6 }) {
-          LiquidRowPillButton({
-            text: this.kbmStrings.undo,
-            darkOverlay: true,
-            onAction: (): void => {
-              if (this.editor.canUndo) {
-                this.editor = this.editor.undo();
-                this.playFeedback(KbmControlHaptic.LIGHT);
-              }
-            },
-          })
-            .opacity(this.editor.canUndo ? 1 : 0.4)
+          Scroll() {
+            Row({ space: 6 }) {
+              LiquidRowPillButton({
+                text: this.kbmStrings.undo,
+                darkOverlay: true,
+                onAction: (): void => {
+                  if (this.editor.canUndo) {
+                    this.editor = this.editor.undo();
+                    this.playFeedback(KbmControlHaptic.LIGHT);
+                  }
+                },
+              })
+                .opacity(this.editor.canUndo ? 1 : 0.4)
 
-          LiquidRowPillButton({
-            text: kbmRedo(this.kbmStrings),
-            darkOverlay: true,
-            onAction: (): void => {
-              if (this.editor.canRedo) {
-                this.editor = this.editor.redo();
-                this.playFeedback(KbmControlHaptic.LIGHT);
-              }
-            },
-          })
-            .opacity(this.editor.canRedo ? 1 : 0.4)
+              LiquidRowPillButton({
+                text: kbmRedo(this.kbmStrings),
+                darkOverlay: true,
+                onAction: (): void => {
+                  if (this.editor.canRedo) {
+                    this.editor = this.editor.redo();
+                    this.playFeedback(KbmControlHaptic.LIGHT);
+                  }
+                },
+              })
+                .opacity(this.editor.canRedo ? 1 : 0.4)
 
-          LiquidRowPillButton({
-            text: `+ ${this.kbmStrings.addControl}`,
-            darkOverlay: true,
-            onAction: (): void => {
-              if (this.editor.controls.length < KBM_MAX_CONTROLS) {
-                this.addMenuOpen = !this.addMenuOpen;
-                this.playFeedback(KbmControlHaptic.LIGHT);
-              }
-            },
-          })
-            .opacity(this.editor.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
-
-          Blank()
+              LiquidRowPillButton({
+                text: `+ ${this.kbmStrings.addControl}`,
+                darkOverlay: true,
+                onAction: (): void => {
+                  if (this.editor.controls.length < KBM_MAX_CONTROLS) {
+                    this.addMenuOpen = !this.addMenuOpen;
+                    this.playFeedback(KbmControlHaptic.LIGHT);
+                  }
+                },
+              })
+                .opacity(this.editor.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .align(Alignment.Start)
+          .layoutWeight(1)
 
           LiquidRowPillButton({
             text: this.kbmStrings.cancel,
@@ -653,6 +664,7 @@ export struct VirtualKbmEditor {
             },
           })
         }
+        .width('100%')
         .padding({ left: 10, right: 10, top: 6, bottom: 6 })
         .alignItems(VerticalAlign.Center)
       }
@@ -670,7 +682,7 @@ export struct VirtualKbmEditor {
         darkOverlay: true,
         backdrop: this.backdrop ?? undefined,
       }) {
-        Row({ space: 6 }) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
           ForEach(
             CONTROL_TYPES_TO_ADD as KbmControlType[],
             (type: KbmControlType): void => {
@@ -687,9 +699,12 @@ export struct VirtualKbmEditor {
             (type: KbmControlType): string => type,
           )
         }
+        .width('100%')
         .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       }
     }
+    .width('94%')
+    .constraintSize({ maxWidth: 560 })
     .margin({ top: 56 })
   }
 
@@ -812,6 +827,8 @@ export struct VirtualKbmEditor {
             this.innerH,
             PILL_WIDTH_VP,
             PILL_HEIGHT_VP,
+            PILL_SNAP_MARGIN_DP,
+            this.editingPortrait ? PILL_PORTRAIT_DEFAULT_TOP_Y_VP : PILL_SNAP_MARGIN_DP,
           );
           this.pillStartX = cur[0];
           this.pillStartY = cur[1];

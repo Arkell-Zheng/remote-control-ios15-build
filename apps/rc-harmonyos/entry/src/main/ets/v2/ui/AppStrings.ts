@@ -145,7 +145,6 @@ export interface RcStringsData {
   readonly privacyTimeout: string;
   readonly privacyOnDesc: string;
   readonly privacyOffDesc: string;
-  readonly privacyActiveBtn: string;
   readonly privacyTurnOnBtn: string;
   readonly privacyNoPerm: string;
   readonly privacyAutoEnable: string;
@@ -420,7 +419,6 @@ export class RcStrings implements RcStringsData {
   readonly privacyTimeout: string;
   readonly privacyOnDesc: string;
   readonly privacyOffDesc: string;
-  readonly privacyActiveBtn: string;
   readonly privacyTurnOnBtn: string;
   readonly privacyNoPerm: string;
   readonly privacyAutoEnable: string;
@@ -675,7 +673,6 @@ export class RcStrings implements RcStringsData {
     this.privacyTimeout = data.privacyTimeout;
     this.privacyOnDesc = data.privacyOnDesc;
     this.privacyOffDesc = data.privacyOffDesc;
-    this.privacyActiveBtn = data.privacyActiveBtn;
     this.privacyTurnOnBtn = data.privacyTurnOnBtn;
     this.privacyNoPerm = data.privacyNoPerm;
     this.privacyAutoEnable = data.privacyAutoEnable;
@@ -1541,7 +1538,6 @@ export const ZhRcStrings: RcStrings = new RcStrings({
   privacyTimeout: '主机尚未确认，请重试',
   privacyOnDesc: '断开后将自动锁定对方电脑',
   privacyOffDesc: '开启后，对方屏幕不再显示桌面',
-  privacyActiveBtn: '关闭',
   privacyTurnOnBtn: '开启',
   privacyNoPerm: '仅免确认设备（我的设备）可用',
   privacyAutoEnable: '连接此电脑时自动开启',
@@ -1792,7 +1788,6 @@ export const EnRcStrings: RcStrings = new RcStrings({
   privacyTimeout: 'No confirmation from host. Try again.',
   privacyOnDesc: 'Locks the remote PC on disconnect',
   privacyOffDesc: 'Hides the desktop on the remote screen',
-  privacyActiveBtn: 'Turn off',
   privacyTurnOnBtn: 'Turn On',
   privacyNoPerm: 'Available only for auto-accept devices',
   privacyAutoEnable: 'Auto-enable on connect',
