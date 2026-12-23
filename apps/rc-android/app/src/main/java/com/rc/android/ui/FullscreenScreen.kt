@@ -1677,7 +1677,8 @@ fun FullscreenScreen(
         0f
     }
 
-    val lockOverlayVisible = state.remoteLocked && state.remoteCanUnlock && state.hintCode == HINT_LOCKED
+    var lockOverlayDismissed by remember(state.remoteLocked, state.activeDevice?.id) { mutableStateOf(false) }
+    val lockOverlayVisible = state.remoteLocked && state.remoteCanUnlock && state.hintCode == HINT_LOCKED && !lockOverlayDismissed
     val mouseToRemote = state.hintCode != HINT_NO_DISPLAY &&
         state.hintCode != HINT_RDP &&
         state.hintCode != HINT_MAC_PERMISSION &&
@@ -2003,6 +2004,15 @@ fun FullscreenScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) { Text(submitLabel) }
                             }
+                            TextButton(
+                                onClick = { lockOverlayDismissed = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = if (en) "Dismiss (control screen directly)" else "关闭（直接操作画面）",
+                                    color = Color(0xFFB8C0CC),
+                                )
+                            }
                         }
                     }
                 }
@@ -2308,7 +2318,15 @@ fun FullscreenScreen(
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onSetPrivacyOverlay = onSetPrivacyOverlay,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
-                onUnlockNow = onUnlockNow,
+                onUnlockNow = {
+                    val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
+                    if (hasSaved) {
+                        onUnlockNow()
+                    } else {
+                        onMenuExpandedChange(false)
+                        lockOverlayDismissed = false
+                    }
+                },
                 onSendCtrlAltDel = if (state.hostMac) {
                     {
                         // A Mac has no Ctrl+Alt+Del: its counterpart is Force Quit, ⌥⌘Esc (Alt+Ctrl+Esc).

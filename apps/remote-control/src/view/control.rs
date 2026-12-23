@@ -361,6 +361,8 @@ pub(super) fn spawn_ctrl_read(
                     }
                     #[cfg(win_mac_desktop)]
                     reader_dpi.lock().unwrap().unlock.on_unlock_result(ok, reason);
+                    #[cfg(linux_desktop)]
+                    window::on_unlock_result(ok, reason);
                 }
                 _ => {}
             }

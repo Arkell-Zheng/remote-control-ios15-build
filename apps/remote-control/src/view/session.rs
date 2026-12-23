@@ -452,6 +452,7 @@ pub(super) fn run_connected(
             window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true, false);
+            window::set_remote_lock_state(false, false);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
             *sh.rx_events.lock().unwrap() = Some(rx_ev_tx.clone());
@@ -729,6 +730,7 @@ pub(super) fn run_connected(
                     Err(reason) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                         window::game_mouse::connected(false);
+                        window::set_remote_lock_state(false, false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
                         let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
@@ -936,6 +938,7 @@ pub(super) fn run_connected(
                     window::set_no_display(false);
                     sh.waiting.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true, false);
+                    window::set_remote_lock_state(false, false);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
                     let mut rx_ev_rx = Some(rx_ev_rx);

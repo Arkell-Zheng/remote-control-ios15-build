@@ -411,7 +411,112 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     crate::toolbar::refresh();
 }
 
-pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
+static REMOTE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REMOTE_CAN_UNLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
+const UNLOCK_FEEDBACK_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_LOCKED.store(locked, std::sync::atomic::Ordering::Release);
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, std::sync::atomic::Ordering::Release);
+    if !locked {
+        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
+            *g = None;
+        }
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn remote_locked() -> bool {
+    REMOTE_LOCKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn unlock_feedback() -> Option<(bool, String)> {
+    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    if let Some((ok, msg, when)) = g.as_ref() {
+        if when.elapsed() < UNLOCK_FEEDBACK_TTL {
+            return Some((*ok, msg.clone()));
+        }
+        *g = None;
+    }
+    None
+}
+
+fn set_unlock_feedback(ok: bool, msg: String) {
+    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, std::time::Instant::now()));
+    crate::toolbar::refresh();
+}
+
+pub(crate) fn wipe_string(s: &mut String) {
+    // SAFETY: writing zeros to every byte preserves UTF-8 validity and avoids dead-store elimination.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+pub fn submit_unlock_password(mut secret: String) {
+    if secret.is_empty() {
+        return;
+    }
+    let sent = if let Some(s) = STATE.get() {
+        match s.ctrl.send(Msg::Unlock {
+            secret: std::mem::take(&mut secret),
+            is_pin: false,
+            auto: false,
+        }) {
+            Ok(()) => true,
+            Err(err) => {
+                if let Msg::Unlock { mut secret, .. } = err.0 {
+                    wipe_string(&mut secret);
+                }
+                false
+            }
+        }
+    } else {
+        wipe_string(&mut secret);
+        false
+    };
+    if sent {
+        set_unlock_feedback(
+            true,
+            crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+        );
+    } else {
+        set_unlock_feedback(
+            false,
+            crate::i18n::tr("连接未就绪，未能发送解锁请求", "Connection not ready — unlock not sent").to_owned(),
+        );
+    }
+}
+
+pub fn on_unlock_result(ok: bool, reason: u8) {
+    use crate::i18n::tr;
+    use crate::proto::{
+        UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK,
+        UNLOCK_RATE_LIMITED, UNLOCK_STILL_LOCKED,
+    };
+    let msg = match (ok, reason) {
+        (true, UNLOCK_OK) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (true, UNLOCK_NOT_LOCKED) => tr("对方已处于解锁状态", "Remote device is already unlocked"),
+        (false, UNLOCK_DISABLED) => tr("对方未启用远程解锁或缺少权限", "Remote unlock is disabled or missing permission"),
+        (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
+        (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
+        (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查密码", "Unlock failed — check password"),
+        (false, UNLOCK_INVALID) => tr("密码格式无效", "Invalid password format"),
+        (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (false, _) => tr("远程解锁失败", "Remote unlock failed"),
+    };
+    set_unlock_feedback(ok, msg.to_owned());
+}
 
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
@@ -3152,6 +3257,25 @@ fn map_mouse_button(b: MouseButton) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_lock_state_tracks_locked_and_unlock_capability() {
+        set_remote_lock_state(false, false);
+        assert!(!remote_locked());
+        assert!(!remote_can_unlock());
+
+        set_remote_lock_state(true, true);
+        assert!(remote_locked());
+        assert!(remote_can_unlock());
+
+        on_unlock_result(false, crate::proto::UNLOCK_STILL_LOCKED);
+        assert!(unlock_feedback().is_some_and(|(ok, _)| !ok));
+
+        set_remote_lock_state(false, true);
+        assert!(!remote_locked());
+        assert!(!remote_can_unlock());
+        assert!(unlock_feedback().is_none());
+    }
 
     #[test]
     fn letterbox_and_physical_pointer_mapping() {

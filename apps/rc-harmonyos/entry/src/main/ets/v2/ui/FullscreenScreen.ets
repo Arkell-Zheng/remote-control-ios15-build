@@ -7,6 +7,7 @@ import {
   AppLayer,
   FeedbackPrefs,
   HapticLevel,
+  HINT_MAC_PERMISSION,
   HINT_NO_DISPLAY,
   HostCursor,
   MonitorInfo,
@@ -373,6 +374,8 @@ export struct FullscreenScreen {
   @Local private gamepadEditing: boolean = false;
   @Local private kbmEditorOpen: boolean = false;
   @Local private kbmRiskDialogOpen: boolean = false;
+  @Local private unlockDialogOpen: boolean = false;
+  @Local private unlockPassword: string = '';
   @Local private kbmGyroActive: boolean = false;
   @Local private kbmCursorUnlocked: boolean = false;
 
@@ -488,6 +491,7 @@ export struct FullscreenScreen {
     return this.menuExpanded ||
       this.kbmEditorOpen ||
       this.kbmRiskDialogOpen ||
+      this.unlockDialogOpen ||
       this.gamepadEditing ||
       this.showTouchTutorial ||
       this.showMorphTutorial ||
@@ -653,9 +657,19 @@ export struct FullscreenScreen {
     this.maybeAutoFocusActiveWindow();
   }
 
+  @Monitor('store.remoteLocked')
+  onRemoteLockedChanged(): void {
+    if (!this.store.remoteLocked && (this.unlockDialogOpen || this.unlockPassword.length > 0)) {
+      this.unlockPassword = '';
+      this.unlockDialogOpen = false;
+    }
+  }
+
   @Monitor('store.sessionPhase')
   onSessionPhaseChanged(): void {
     if (this.store.sessionPhase !== SessionPhase.Connected) {
+      this.unlockPassword = '';
+      this.unlockDialogOpen = false;
       this.releaseAllInputs();
     }
   }
@@ -1517,6 +1531,11 @@ export struct FullscreenScreen {
       this.kbmRiskDialogOpen = false;
       return true;
     }
+    if (this.unlockDialogOpen) {
+      this.unlockPassword = '';
+      this.unlockDialogOpen = false;
+      return true;
+    }
     if (this.kbmEditorOpen) {
       this.kbmEditorOpen = false;
       this.syncKbmRuntime();
@@ -1556,6 +1575,104 @@ export struct FullscreenScreen {
     }
     this.onExitToHub();
     return true;
+  }
+
+  @Builder
+  private buildUnlockDialog() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .onClick(() => {
+          this.unlockPassword = '';
+          this.unlockDialogOpen = false;
+        })
+
+      Column() {
+        FloatingGlass({
+          backdrop: this.activeBackdrop,
+          cornerRadius: RcRadii.sheet,
+          darkOverlay: true,
+          elevation: 18,
+        }) {
+          Column({ space: 14 }) {
+            Text(this.strings.isEn ? 'Unlock Remote Computer' : '解锁远端电脑')
+              .fontSize(17)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.label)
+              .width('100%')
+
+            Text(this.strings.isEn
+              ? 'Enter the login password. If it is only a passwordless screensaver, close this dialog and tap the screen.'
+              : '请输入系统解锁密码。若对方仅处于无密码屏保，可关闭后直接点击画面唤醒。')
+              .fontSize(13)
+              .lineHeight(19)
+              .fontColor(DarkRcPalette.label2)
+              .width('100%')
+
+            TextInput({
+              placeholder: this.strings.isEn ? 'Password' : '输入解锁密码',
+              text: this.unlockPassword,
+            })
+              .type(InputType.Password)
+              .fontColor(DarkRcPalette.label)
+              .placeholderColor(DarkRcPalette.label3)
+              .backgroundColor('#22FFFFFF')
+              .borderRadius(RcRadii.card)
+              .width('100%')
+              .onChange((val: string): void => {
+                this.unlockPassword = val;
+              })
+              .onSubmit((): void => {
+                const secret: string = this.unlockPassword;
+                if (secret.length > 0) {
+                  this.unlockPassword = '';
+                  this.unlockDialogOpen = false;
+                  this.store.unlockWithSecret(secret, false, false);
+                }
+              })
+
+            Row({ space: 10 }) {
+              LiquidRowPillButton({
+                text: this.strings.isEn ? 'Cancel' : '取消',
+                pillStyle: PillButtonStyle.Secondary,
+                darkOverlay: true,
+                onAction: () => {
+                  this.unlockPassword = '';
+                  this.unlockDialogOpen = false;
+                },
+                onHaptic: () => this.playUiHaptic(),
+              })
+                .layoutWeight(1)
+
+              LiquidRowPillButton({
+                text: this.strings.isEn ? 'Unlock' : '解锁',
+                pillStyle: PillButtonStyle.Primary,
+                darkOverlay: true,
+                onAction: () => {
+                  const secret: string = this.unlockPassword;
+                  if (secret.length > 0) {
+                    this.unlockPassword = '';
+                    this.unlockDialogOpen = false;
+                    this.store.unlockWithSecret(secret, false, false);
+                  }
+                },
+                onHaptic: () => this.playUiHaptic(),
+              })
+                .layoutWeight(1)
+            }
+            .width('100%')
+          }
+          .padding(20)
+          .width('100%')
+        }
+      }
+      .width('86%')
+      .constraintSize({ maxWidth: 420 })
+    }
+    .width('100%')
+    .height('100%')
   }
 
   @Builder
@@ -2468,12 +2585,14 @@ export struct FullscreenScreen {
       FullscreenStatusOverlay({
         phase: this.store.sessionPhase,
         errorMessage: this.store.sessionMessage,
+        macPermissionMessage: this.store.hintCode === HINT_MAC_PERMISSION ? this.store.hintMessage : '',
         noDisplay: this.noDisplayActive,
         vdriverStatus: this.store.vdriverStatus,
         vdriverError: this.store.vdriverError,
         hostMac: this.store.hostMac,
         privacyActive: this.store.privacyScreen,
         hostLocked: this.store.remoteLocked,
+        canUnlock: this.store.remoteCanUnlock,
         canVaultUnlock: this.store.remoteCanUnlock &&
           this.store.activeDevice !== null &&
           this.store.unlockVaultMeta.has(this.store.activeDevice.id),
@@ -2497,6 +2616,11 @@ export struct FullscreenScreen {
           if (this.store.activeDevice !== null) {
             this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
           }
+        },
+        onOpenUnlockDialog: (): void => {
+          this.menuExpanded = false;
+          this.unlockPassword = '';
+          this.unlockDialogOpen = true;
         },
         onHaptic: (): void => this.playUiHaptic(),
       })
@@ -2610,6 +2734,11 @@ export struct FullscreenScreen {
           if (this.store.activeDevice !== null) {
             this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
           }
+        },
+        onOpenUnlockDialog: (): void => {
+          this.menuExpanded = false;
+          this.unlockPassword = '';
+          this.unlockDialogOpen = true;
         },
         onSendCtrlAltDel: (): void => {
           this.sendCtrlAltDel();
@@ -2741,6 +2870,10 @@ export struct FullscreenScreen {
       // Virtual KBM first-time anti-cheat risk notice dialog
       if (this.kbmRiskDialogOpen) {
         this.buildKbmRiskNoticeDialog()
+      }
+
+      if (this.unlockDialogOpen && this.store.remoteLocked) {
+        this.buildUnlockDialog()
       }
 
       // Onboarding tutorial overlays

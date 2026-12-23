@@ -617,7 +617,15 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
-    let can_unlock = (cfg!(windows) && service || cfg!(target_os = "macos")) && allow_privacy;
+    let can_unlock = {
+        #[cfg(windows)]
+        let platform_ok = service;
+        #[cfg(target_os = "macos")]
+        let platform_ok = crate::macsys::can_post_events();
+        #[cfg(not(win_mac_desktop))]
+        let platform_ok = false;
+        platform_ok && allow_privacy
+    };
     let sh = Arc::new(PipeShared {
         read_only,
         #[cfg(windows)]

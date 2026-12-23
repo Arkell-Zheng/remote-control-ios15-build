@@ -133,6 +133,7 @@ enum MoreView {
     Privacy,
     Guide,
     MacKeys,
+    Unlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,6 +322,7 @@ pub(crate) struct ToolbarUi {
     vdisp_h_buf: String,
     vdisp_hz_buf: String,
     vdisp_synced_dev: String,
+    unlock_password: String,
     closing_vdisp: HashSet<String>,
     cached_hotkeys: Option<Hotkeys>,
     pill: FullscreenPill,
@@ -349,6 +351,7 @@ impl ToolbarUi {
             vdisp_h_buf: DEFAULT_HEIGHT.to_string(),
             vdisp_hz_buf: DEFAULT_HZ.to_string(),
             vdisp_synced_dev: String::new(),
+            unlock_password: String::new(),
             closing_vdisp: HashSet::new(),
             cached_hotkeys: None,
             pill: FullscreenPill::new(now),
@@ -386,6 +389,7 @@ impl ToolbarUi {
         }
         if next != Some(Popup::More) {
             self.more_view = MoreView::Main;
+            window::wipe_string(&mut self.unlock_password);
         }
         self.popup = next;
         self.popup_opened_at = next.map(|_| Instant::now());
@@ -1080,6 +1084,7 @@ impl ToolbarUi {
                 MoreView::Privacy => 388.0,
                 MoreView::Guide => 368.0,
                 MoreView::MacKeys => 340.0,
+                MoreView::Unlock => 320.0,
             },
         };
         let x = (anchor_x - width * 0.5).clamp(8.0, (screen.width() - width - 8.0).max(8.0));
@@ -1278,6 +1283,13 @@ impl ToolbarUi {
 
     fn popup_stats(&self, ui: &mut egui::Ui, info: &Info, pal: Palette) {
         ui.label(egui::RichText::new(tr("实时状态", "Live Stats")).strong().size(13.0));
+        if window::remote_locked() {
+            ui.label(
+                egui::RichText::new(tr("对方已锁屏或正在显示屏保", "Remote screen is locked or showing a screensaver"))
+                    .size(12.0)
+                    .color(pal.text2),
+            );
+        }
         if let Some(why) = &info.closed {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(why).size(12.0).color(pal.red_fg));
@@ -2104,6 +2116,15 @@ impl ToolbarUi {
                 self.popup_more_mac_keys(ui, pal, on_glass);
                 return;
             }
+            MoreView::Unlock => {
+                if !window::input() || window::detached() || !window::remote_can_unlock() {
+                    window::wipe_string(&mut self.unlock_password);
+                    self.more_view = MoreView::Main;
+                } else {
+                    self.popup_more_unlock(ui, pal, on_glass);
+                    return;
+                }
+            }
             MoreView::Main => {}
         }
 
@@ -2114,6 +2135,27 @@ impl ToolbarUi {
         let hk_str = |a: HotkeyAction| keys.get(a).map(|h| h.label());
 
         ui.spacing_mut().item_spacing.y = 2.0;
+
+        if input && !detached && window::remote_can_unlock() {
+            if menu_row(
+                ui,
+                ActionIcon::Privacy,
+                pal.green,
+                tr("解锁屏幕", "Unlock screen"),
+                Some(tr("输入密码", "Password")),
+                pal.text3,
+                true,
+                pal,
+                on_glass,
+            )
+            .clicked()
+            {
+                self.more_view = MoreView::Unlock;
+            }
+            ui.add_space(4.0);
+            hsep(ui, pal.sep_for(on_glass));
+            ui.add_space(4.0);
+        }
 
         if host_mac {
             if input && !detached {
@@ -2426,6 +2468,51 @@ impl ToolbarUi {
         .clicked()
         {
             self.more_view = MoreView::Guide;
+        }
+    }
+
+    fn popup_more_unlock(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
+        if sub_header(ui, tr("解锁屏幕", "Unlock screen"), pal, on_glass) {
+            window::wipe_string(&mut self.unlock_password);
+            self.more_view = MoreView::Main;
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(tr(
+                "输入对方系统密码以解锁；若仅处于无密码屏保，可直接点击画面唤醒。",
+                "Enter the remote password to unlock; tap the screen directly for a passwordless screensaver.",
+            ))
+            .size(11.5)
+            .color(pal.text2),
+        );
+        ui.add_space(8.0);
+
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.unlock_password)
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .hint_text(tr("输入解锁密码", "Password")),
+        );
+        let submit_enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        if let Some((ok, msg)) = window::unlock_feedback() {
+            ui.add_space(6.0);
+            let color = if ok { pal.green_fg } else { pal.red_fg };
+            ui.label(egui::RichText::new(msg).size(12.0).color(color));
+        }
+
+        ui.add_space(8.0);
+        let can_submit = !self.unlock_password.is_empty();
+        let clicked = ui
+            .add_enabled(
+                can_submit,
+                egui::Button::new(tr("解锁", "Unlock")).min_size(egui::vec2(ui.available_width(), 30.0)),
+            )
+            .clicked();
+        if (clicked || submit_enter) && can_submit {
+            let secret = std::mem::take(&mut self.unlock_password);
+            window::submit_unlock_password(secret);
         }
     }
 

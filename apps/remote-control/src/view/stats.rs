@@ -79,20 +79,14 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             ],
         ),
         HINT_LOCKED => (
-            tr("对方已锁屏，请对方解锁", "Remote PC is locked — ask them to unlock"),
-            vec![
-                row(
-                    tr("画面", "Display"),
-                    tr("对方解锁后自动回来", "Will return automatically once unlocked"),
+            tr("对方已锁屏或正在显示屏保", "Remote screen is locked or showing a screensaver"),
+            vec![row(
+                tr("恢复", "Resume"),
+                tr(
+                    "请对方在自己的电脑上退出屏保；如系统提示，请先解锁",
+                    "Ask someone at the remote computer to dismiss the screensaver or unlock the screen if prompted",
                 ),
-                row(
-                    tr("以后", "Tip"),
-                    tr(
-                        "Windows 端安装后台服务后，锁屏时也能远程解锁",
-                        "On Windows, install the background service to unlock remotely",
-                    ),
-                ),
-            ],
+            )],
         ),
         HINT_NO_SAS => (
             tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del"),
@@ -680,6 +674,14 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
 mod tests {
     use super::*;
     use net::PathKind;
+
+    #[test]
+    fn locked_hint_covers_screensavers_and_points_to_local_recovery() {
+        let (badge, rows) = hint_text(crate::proto::HINT_LOCKED).unwrap();
+        assert!(badge.contains(tr("屏保", "screensaver")));
+        assert!(rows.iter().any(|(_, text)| text.contains(tr("自己的电脑", "remote computer"))));
+        assert!(rows.iter().all(|(_, text)| !text.contains(tr("服务", "service"))));
+    }
 
     #[test]
     fn paused_public_relay_without_frames_keeps_the_network_estimate() {

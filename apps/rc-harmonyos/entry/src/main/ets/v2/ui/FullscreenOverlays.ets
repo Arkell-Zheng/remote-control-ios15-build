@@ -406,12 +406,14 @@ export struct FullscreenZoomPill {
 export struct FullscreenStatusOverlay {
   @Param phase: SessionPhase = SessionPhase.Connected;
   @Param errorMessage: string = '';
+  @Param macPermissionMessage: string = '';
   @Param noDisplay: boolean = false;
   @Param vdriverStatus: number = 0;
   @Param vdriverError: string = '';
   @Param hostMac: boolean = false;
   @Param privacyActive: boolean = false;
   @Param hostLocked: boolean = false;
+  @Param canUnlock: boolean = false;
   @Param canVaultUnlock: boolean = false;
   @Param hideBottomBanners: boolean = false;
   @Param backdrop: GlassBackdrop | undefined = undefined;
@@ -421,6 +423,7 @@ export struct FullscreenStatusOverlay {
   @Event onInstallVirtualDriver: () => void = () => {};
   @Event onCreateVirtualDisplay: () => void = () => {};
   @Event onUnlockWithVault: () => void = () => {};
+  @Event onOpenUnlockDialog: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   private readonly env: WindowEnvStore = windowEnv;
@@ -473,8 +476,8 @@ export struct FullscreenStatusOverlay {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      // Remote host locked vault-unlock banner
-      if (!this.hideBottomBanners && this.hostLocked && this.canVaultUnlock && this.phase === SessionPhase.Connected && !this.noDisplay) {
+      // Remote host locked unlock banner (non-blocking so passwordless screensavers can be tapped directly)
+      if (!this.hideBottomBanners && this.hostLocked && this.canUnlock && this.phase === SessionPhase.Connected && !this.noDisplay) {
         Stack({ alignContent: Alignment.Bottom }) {
           FloatingGlass({
             cornerRadius: RcRadii.card,
@@ -488,17 +491,25 @@ export struct FullscreenStatusOverlay {
                 .fontColor([DarkRcPalette.warnText])
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
 
-              Text(this.strings.isEn ? 'Remote screen is locked' : '远端电脑已锁屏')
+              Text(this.strings.isEn ? 'Remote screen is locked' : '远端电脑已锁屏或屏保')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
                 .maxLines(1)
 
               LiquidRowPillButton({
-                text: this.strings.isEn ? 'Unlock' : '一键解锁',
+                text: this.canVaultUnlock
+                  ? (this.strings.isEn ? 'Unlock' : '一键解锁')
+                  : (this.strings.isEn ? 'Unlock' : '输入密码'),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
-                onAction: () => this.onUnlockWithVault(),
+                onAction: () => {
+                  if (this.canVaultUnlock) {
+                    this.onUnlockWithVault();
+                  } else {
+                    this.onOpenUnlockDialog();
+                  }
+                },
                 onHaptic: () => this.onHaptic(),
               })
             }
@@ -510,6 +521,18 @@ export struct FullscreenStatusOverlay {
         .height('100%')
         .padding({ bottom: this.env.safeBottom + (this.privacyActive ? 54 : 18) })
         .hitTestBehavior(HitTestMode.None)
+      }
+
+      if (this.phase === SessionPhase.Connected && !this.noDisplay && this.macPermissionMessage.length > 0) {
+        Text(this.macPermissionMessage)
+          .fontSize(14)
+          .fontColor(DarkRcPalette.label)
+          .textAlign(TextAlign.Center)
+          .padding(16)
+          .backgroundColor('#EE17191D')
+          .borderRadius(RcRadii.card)
+          .margin({ left: 24, right: 24 })
+          .hitTestBehavior(HitTestMode.None)
       }
 
       // No-display state on connected session

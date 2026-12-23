@@ -1358,9 +1358,18 @@ private fun ControlCenterSecurityPage(
         P2MenuSep(verticalPadding = 10.dp)
 
         if (state.remoteLocked && state.remoteCanUnlock) {
+            val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
             P2ActionRow(
-                title = if (s.isEn) "Unlock Now" else "一键解锁",
-                trailingText = if (s.isEn) "PIN / Password" else "发送已存凭据",
+                title = if (s.isEn) {
+                    if (hasSaved) "Unlock Now" else "Unlock Screen"
+                } else {
+                    if (hasSaved) "一键解锁" else "解锁屏幕"
+                },
+                trailingText = if (s.isEn) {
+                    "PIN / Password"
+                } else {
+                    if (hasSaved) "发送已存凭据" else "输入密码"
+                },
                 onClick = onUnlockNow,
             )
             Spacer(modifier = Modifier.height(7.dp))

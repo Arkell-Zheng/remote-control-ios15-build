@@ -230,7 +230,16 @@ final class AppModel: ObservableObject {
     static let elevatedHintCode = 6
     static let maxVirtualDisplays = 4
     static func isBlockingHint(_ code: Int) -> Bool { code != 0 && code != Self.elevatedHintCode }
-    var hasBlockingHint: Bool { Self.isBlockingHint(hintCode) }
+    @Published var lockOverlayDismissed = false
+    var hasBlockingHint: Bool {
+        if hintCode == Self.lockedHintCode && lockOverlayDismissed { return false }
+        return Self.isBlockingHint(hintCode)
+    }
+
+    func dismissLockOverlay() {
+        guard hintCode == Self.lockedHintCode else { return }
+        lockOverlayDismissed = true
+    }
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
 
@@ -1826,6 +1835,7 @@ final class AppModel: ObservableObject {
         unlockPolicy.reset()
         remoteLocked = false
         remoteCanUnlock = false
+        lockOverlayDismissed = false
         remoteRelativeMouse = false
         autoImePolicy.reset()
     }
@@ -2097,6 +2107,7 @@ final class AppModel: ObservableObject {
             awaitNewPicture(redialing: true)
             hintCode = 0
             hintMessage = ""
+            lockOverlayDismissed = false
             if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
             autoDisplayPromptHandled = false
         }
@@ -2392,6 +2403,9 @@ final class AppModel: ObservableObject {
                 return
             }
         }
+        if code != Self.lockedHintCode || hintCode != Self.lockedHintCode {
+            lockOverlayDismissed = false
+        }
         if lostDisplay || recoveredFromHint { awaitNewPicture() }
         hintCode = code
         hintMessage = Self.forThisDevice(message)
@@ -2488,6 +2502,7 @@ final class AppModel: ObservableObject {
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
         if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
+        if !unlockPolicy.remoteLocked { lockOverlayDismissed = false }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
             let secret = cred.secret

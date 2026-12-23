@@ -254,7 +254,7 @@ mod macos_hid {
     const KEY_A: u16 = 0x00;
     const KEY_RETURN: u16 = 0x24;
     const KEY_DELETE: u16 = 0x33;
-    const KEY_ESCAPE: u16 = 0x35;
+    const KEY_SHIFT: u16 = 0x38;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -308,9 +308,16 @@ mod macos_hid {
             }
         }
 
-        // Focus password field.
-        tap_key(src.0, KEY_ESCAPE, 0);
+        // Wake screensaver or focus password field with a harmless modifier tap.
+        // Avoid Escape: it can re-sleep the display on an empty password field.
+        tap_key(src.0, KEY_SHIFT, 0);
         std::thread::sleep(Duration::from_millis(150));
+
+        // If the host was only in a passwordless screensaver, the wake key already
+        // dismissed it. Never send Cmd+A / Delete into an unlocked desktop.
+        if !is_screen_locked() {
+            return;
+        }
 
         // Clear any leftover input (Cmd+A then Delete).
         tap_key(src.0, KEY_A, FLAG_COMMAND);

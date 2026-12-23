@@ -529,6 +529,7 @@ export struct FullscreenControlCenter {
   @Event onSetPrivacyOverlay: (overlay: boolean) => void = () => {};
   @Event onSetLockOnDisconnect: (enabled: boolean) => void = () => {};
   @Event onUnlockWithVault: () => void = () => {};
+  @Event onOpenUnlockDialog: () => void = () => {};
   @Event onSendCtrlAltDel: () => void = () => {};
   @Event onSendForceQuitMac: () => void = () => {};
   @Event onSetNativeMultiTouch: (enabled: boolean) => void = () => {};
@@ -1513,18 +1514,26 @@ export struct FullscreenControlCenter {
 
           HairlineDivider({ darkOverlay: true })
 
-          if (!this.hostMac && this.remoteLocked && this.remoteCanUnlock && this.canVaultUnlock) {
+          if (this.remoteLocked && this.remoteCanUnlock) {
             Row({ space: 8 }) {
-              Text(this.strings.isEn ? 'Remote host is locked' : '远端电脑当前已锁屏')
+              Text(this.strings.isEn ? 'Remote host is locked' : '远端电脑已锁屏或屏保')
                 .fontSize(12.5)
                 .fontColor(DarkRcPalette.warnText)
                 .layoutWeight(1)
 
               LiquidRowPillButton({
-                text: this.strings.isEn ? 'Unlock' : '一键解锁',
+                text: this.canVaultUnlock
+                  ? (this.strings.isEn ? 'Unlock' : '一键解锁')
+                  : (this.strings.isEn ? 'Unlock' : '输入密码'),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
-                onAction: () => this.onUnlockWithVault(),
+                onAction: () => {
+                  if (this.canVaultUnlock) {
+                    this.onUnlockWithVault();
+                  } else {
+                    this.onOpenUnlockDialog();
+                  }
+                },
                 onHaptic: () => this.onHaptic(),
               })
             }
