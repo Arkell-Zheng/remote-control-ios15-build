@@ -5646,3 +5646,227 @@ fn qlog_packet_lost_trigger() {
         ]
     );
 }
+
+fn setup_adaptive_threshold_pair(
+    latency: Duration,
+    configure: impl FnOnce(&mut TransportConfig),
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .initial_rtt(latency * 2);
+    configure(&mut transport);
+    let mut client_cfg = client_config();
+    client_cfg.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.routes.set_latency(latency);
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    pair.drive();
+    (pair, client_ch, server_ch)
+}
+
+fn emit_client_ping(pair: &mut Pair, client_ch: ConnectionHandle) -> (Transmit, Bytes) {
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.drive(pair.time);
+    if pair.client.outbound.is_empty()
+        && let Some(t) = pair.client.next_wakeup()
+    {
+        pair.time = pair.time.max(t);
+        pair.client.drive(pair.time);
+    }
+    pair.client
+        .outbound
+        .pop_front()
+        .expect("ping should emit one packet")
+}
+
+fn schedule_client_packet_delayed(
+    pair: &mut Pair,
+    packet: Transmit,
+    buffer: Bytes,
+    extra_delay: Duration,
+) {
+    let latency = pair.routes.as_basic().latency;
+    pair.server.inbound.push(
+        pair.time + latency + extra_delay,
+        util::Inbound {
+            ecn: packet.ecn,
+            packet: buffer.as_ref().into(),
+            remote: Pair::CLIENT_ADDR,
+            dst_ip: Some(Pair::SERVER_ADDR.ip()),
+        },
+    );
+}
+
+fn drive_with_inbound(pair: &mut Pair) {
+    loop {
+        pair.drive();
+        if pair.server.inbound.is_empty() && pair.client.inbound.is_empty() {
+            break;
+        }
+        assert!(pair.advance_time());
+        pair.drive_client();
+        pair.drive_server();
+    }
+}
+
+#[test]
+fn adaptive_threshold_untouched_without_reordering() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = setup_adaptive_threshold_pair(Duration::from_millis(20), |_| {});
+
+    let mut packets = Vec::new();
+    for _ in 0..20 {
+        packets.push(emit_client_ping(&mut pair, client_ch));
+    }
+    // Genuinely drop packet #5 (index 4); deliver all others in order.
+    let _ = packets.remove(4);
+    for (pkt, buf) in packets {
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    drive_with_inbound(&mut pair);
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PathId::ZERO)
+            .unwrap()
+            .lost_packets,
+        1
+    );
+    let (pkt_thresh, time_thresh) = pair
+        .client_conn_mut(client_ch)
+        .path_thresholds(PathId::ZERO);
+    assert_eq!(pkt_thresh, 3);
+    assert_eq!(time_thresh, 9.0 / 8.0);
+}
+
+#[test]
+fn adaptive_threshold_raises_on_spurious_loss_and_prevents_subsequent_false_loss() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = setup_adaptive_threshold_pair(Duration::from_millis(20), |_| {});
+
+    // Round 1: reorder packet P by 10 packets and +25ms alongside a real drop so lost_packets
+    // stays non-empty (verifying adaptation does not require lost_packets.is_empty()).
+    let _real_drop_1 = emit_client_ping(&mut pair, client_ch);
+    let (reordered_p, reordered_p_buf) = emit_client_ping(&mut pair, client_ch);
+    schedule_client_packet_delayed(&mut pair, reordered_p, reordered_p_buf, Duration::from_millis(25));
+    for _ in 0..10 {
+        let (pkt, buf) = emit_client_ping(&mut pair, client_ch);
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    drive_with_inbound(&mut pair);
+
+    let (pkt_thresh, time_thresh) = pair
+        .client_conn_mut(client_ch)
+        .path_thresholds(PathId::ZERO);
+    assert!(
+        pkt_thresh >= 11,
+        "expected packet_threshold >= 11, got {pkt_thresh}"
+    );
+    assert!(
+        time_thresh > 9.0 / 8.0,
+        "expected time_threshold > 1.125, got {time_thresh}"
+    );
+
+    // Round 2: repeat an identical 10-packet / +25ms reorder on Q plus one real drop.
+    // Only the real drop should be declared lost; Q must not be falsely declared lost.
+    let lost_before = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap()
+        .lost_packets;
+    let _real_drop_2 = emit_client_ping(&mut pair, client_ch);
+    let (reordered_q, reordered_q_buf) = emit_client_ping(&mut pair, client_ch);
+    schedule_client_packet_delayed(&mut pair, reordered_q, reordered_q_buf, Duration::from_millis(25));
+    for _ in 0..10 {
+        let (pkt, buf) = emit_client_ping(&mut pair, client_ch);
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    drive_with_inbound(&mut pair);
+
+    let lost_after = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap()
+        .lost_packets;
+    assert_eq!(
+        lost_after - lost_before,
+        1,
+        "only the real drop should be counted lost after adaptation"
+    );
+}
+
+#[test]
+fn adaptive_threshold_respects_ceiling_and_real_loss_still_detected() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = setup_adaptive_threshold_pair(Duration::from_millis(20), |t| {
+        // High pacing rate so all 160 pings emit at the same timestamp without advancing time.
+        t.max_outgoing_bytes_per_second(Some(1_000_000_000));
+    });
+
+    // Emit 128 unacked packets first so `reordered` uses a 2-byte PN encoding (RFC 9000 A.3
+    // wraps 1-byte PNs at distance >= 128), then reorder by 128 packets (within Dedup's
+    // 129-packet window so distance + 1 = 129 clamps to MAX_ADAPTIVE_PACKET_THRESHOLD = 128)
+    // and delay +70ms (total ~110ms > 2.5 * 40ms RTT, while still within 2 * pto_base).
+    for _ in 0..128 {
+        let (pkt, buf) = emit_client_ping(&mut pair, client_ch);
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    let (reordered, reordered_buf) = emit_client_ping(&mut pair, client_ch);
+    schedule_client_packet_delayed(&mut pair, reordered, reordered_buf, Duration::from_millis(70));
+    for _ in 0..128 {
+        let (pkt, buf) = emit_client_ping(&mut pair, client_ch);
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    drive_with_inbound(&mut pair);
+
+    let (pkt_thresh, time_thresh) = pair
+        .client_conn_mut(client_ch)
+        .path_thresholds(PathId::ZERO);
+    assert_eq!(pkt_thresh, 128);
+    assert!(
+        (time_thresh - 2.5).abs() < 1e-6,
+        "expected time_threshold capped at 2.5, got {time_thresh}"
+    );
+
+    // Genuinely drop a subsequent packet; time_threshold must still detect it.
+    let lost_before = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap()
+        .lost_packets;
+    let _dropped = emit_client_ping(&mut pair, client_ch);
+    let (after_pkt, after_buf) = emit_client_ping(&mut pair, client_ch);
+    schedule_client_packet_delayed(&mut pair, after_pkt, after_buf, Duration::ZERO);
+    drive_with_inbound(&mut pair);
+
+    let lost_after = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap()
+        .lost_packets;
+    assert_eq!(lost_after - lost_before, 1);
+}
+
+#[test]
+fn adaptive_threshold_preserves_higher_user_config() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = setup_adaptive_threshold_pair(Duration::from_millis(20), |t| {
+        t.packet_threshold(200);
+    });
+
+    // Trigger a time-threshold spurious loss at reorder distance 20.
+    let (reordered, reordered_buf) = emit_client_ping(&mut pair, client_ch);
+    schedule_client_packet_delayed(&mut pair, reordered, reordered_buf, Duration::from_millis(60));
+    for _ in 0..20 {
+        let (pkt, buf) = emit_client_ping(&mut pair, client_ch);
+        schedule_client_packet_delayed(&mut pair, pkt, buf, Duration::ZERO);
+    }
+    drive_with_inbound(&mut pair);
+
+    let (pkt_thresh, time_thresh) = pair
+        .client_conn_mut(client_ch)
+        .path_thresholds(PathId::ZERO);
+    assert_eq!(pkt_thresh, 200);
+    assert!(time_thresh > 9.0 / 8.0);
+}

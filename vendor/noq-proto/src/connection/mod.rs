@@ -2988,7 +2988,7 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(&ack, space, path) {
+        if self.detect_spurious_loss(now, &ack, space, path) {
             self.path_stats.get_mut(path).spurious_congestion_events += 1;
             self.path_data_mut(path)
                 .congestion
@@ -3124,21 +3124,32 @@ impl Connection {
         Ok(())
     }
 
-    fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, path: PathId) -> bool {
+    fn detect_spurious_loss(
+        &mut self,
+        now: Instant,
+        ack: &frame::Ack,
+        space: SpaceId,
+        path: PathId,
+    ) -> bool {
         let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
 
         if lost_packets.is_empty() {
             return false;
         }
 
+        let mut max_reorder_dist: Option<u64> = None;
+        let mut max_spurious_rtt = Duration::ZERO;
         for range in ack.iter() {
-            let spurious_losses: Vec<u64> = lost_packets
+            let spurious_losses: Vec<(u64, Instant)> = lost_packets
                 .iter_range(range.clone())
-                .map(|(pn, _info)| pn)
+                .map(|(pn, info)| (pn, info.time_sent))
                 .collect();
 
-            for pn in spurious_losses {
+            for (pn, time_sent) in spurious_losses {
                 lost_packets.remove(pn);
+                let dist = ack.largest.saturating_sub(pn);
+                max_reorder_dist = Some(max_reorder_dist.map_or(dist, |m| m.max(dist)));
+                max_spurious_rtt = max_spurious_rtt.max(now.saturating_duration_since(time_sent));
             }
         }
 
@@ -3146,7 +3157,30 @@ impl Connection {
         // then we have raised a spurious congestion event in the past.
         // We cannot conclude when there are remaining packets,
         // but future ACK frames might indicate a spurious loss detection.
-        lost_packets.is_empty()
+        let all_spurious = lost_packets.is_empty();
+
+        if space == SpaceId::Data
+            && let Some(max_reorder_dist) = max_reorder_dist
+        {
+            let pkt_ceiling = MAX_ADAPTIVE_PACKET_THRESHOLD.max(self.config.packet_threshold);
+            let time_ceiling = MAX_ADAPTIVE_TIME_THRESHOLD.max(self.config.time_threshold);
+            let path_data = self.path_data_mut(path);
+            let needed_pkt = max_reorder_dist.saturating_add(1).min(pkt_ceiling as u64) as u32;
+            if needed_pkt > path_data.packet_threshold {
+                path_data.packet_threshold = needed_pkt;
+            }
+
+            let rtt = path_data.rtt.conservative();
+            if !rtt.is_zero() {
+                let needed_time = (max_spurious_rtt.as_secs_f32() / rtt.as_secs_f32() + 0.125)
+                    .min(time_ceiling);
+                if needed_time > path_data.time_threshold {
+                    path_data.time_threshold = needed_time;
+                }
+            }
+        }
+
+        all_spurious
     }
 
     /// Drain lost packets that we reasonably think will never arrive
@@ -3329,10 +3363,18 @@ impl Connection {
 
         let path = self.path_data(path_id);
         let in_flight_mtu_probe = path.mtud.in_flight_mtu_probe();
+        let (packet_threshold, time_threshold) = if pn_space == SpaceId::Data {
+            (path.packet_threshold as u64, path.time_threshold)
+        } else {
+            (
+                self.config.packet_threshold as u64,
+                self.config.time_threshold,
+            )
+        };
         let loss_delay = path
             .rtt
             .conservative()
-            .mul_f32(self.config.time_threshold)
+            .mul_f32(time_threshold)
             .max(TIMER_GRANULARITY);
         let first_packet_after_rtt_sample = path.first_packet_after_rtt_sample;
 
@@ -3340,7 +3382,6 @@ impl Connection {
             .for_path(path_id)
             .largest_acked_packet_pn
             .expect("detect_lost_packets only to be called if path received at least one ACK");
-        let packet_threshold = self.config.packet_threshold as u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -3549,7 +3590,14 @@ impl Connection {
 
             if lost_ack_eliciting {
                 self.path_stats.get_mut(path_id).congestion_events += 1;
-                self.path_data_mut(path_id).congestion.on_congestion_event(
+                let (cfg_pkt_threshold, cfg_time_threshold) =
+                    (self.config.packet_threshold, self.config.time_threshold);
+                let path = self.path_data_mut(path_id);
+                if in_persistent_congestion {
+                    path.packet_threshold = cfg_pkt_threshold;
+                    path.time_threshold = cfg_time_threshold;
+                }
+                path.congestion.on_congestion_event(
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
@@ -6951,6 +6999,13 @@ impl Connection {
         self.path_data(path_id).current_mtu()
     }
 
+    /// Returns the current adaptive Data-space `(packet_threshold, time_threshold)` for a path
+    #[cfg(test)]
+    pub(crate) fn path_thresholds(&self, path_id: PathId) -> (u32, f32) {
+        let path = self.path_data(path_id);
+        (path.packet_threshold, path.time_threshold)
+    }
+
     /// Triggers path validation on all paths
     #[cfg(test)]
     pub(crate) fn trigger_path_validation(&mut self) {
@@ -7614,6 +7669,12 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 /// Prevents overflow and improves behavior in extreme circumstances.
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Upper bound on adaptive RFC 9002 §6.1.1 packet reordering threshold for Data space.
+const MAX_ADAPTIVE_PACKET_THRESHOLD: u32 = 128;
+
+/// Upper bound on adaptive RFC 9002 §6.1.2 time reordering threshold multiplier for Data space.
+const MAX_ADAPTIVE_TIME_THRESHOLD: f32 = 2.5;
 
 /// The max interval between successive tail-loss probes.
 ///
