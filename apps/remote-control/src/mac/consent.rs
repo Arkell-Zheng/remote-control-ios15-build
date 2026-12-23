@@ -45,6 +45,7 @@ pub(crate) fn is_prompt_active() -> bool {
 pub enum Kind {
     New { via_code: bool },
     Trusted,
+    Terminal { trusted: bool, via_code: bool },
     Remember,
     Files,
     Text,
@@ -127,6 +128,8 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         (Kind::Text, false) => format!("{name} 想发送文字"),
         (Kind::Files, true) => format!("{name} wants to send files"),
         (Kind::Files, false) => format!("{name} 想给本机发送文件"),
+        (Kind::Terminal { .. }, true) => format!("{name} wants terminal / Agent control on this Mac"),
+        (Kind::Terminal { .. }, false) => format!("{name} 请求终端 / Agent 控制本机"),
         (_, true) => format!("{name} wants to control this Mac"),
         (_, false) => format!("{name} 请求控制本机"),
     };
@@ -134,6 +137,18 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         Kind::Trusted => tr(
             "信任设备（「始终允许」将设为我的设备，免确认远控及远程管理）",
             "Trusted device (\"Always Allow\" adds to My Devices for unattended control & management)",
+        ),
+        Kind::Terminal { trusted: true, .. } => tr(
+            "信任设备 · 允许后 10 分钟内连续操作免重复确认（「始终允许」将设为我的设备）",
+            "Trusted device · 10 min idle grace (\"Always Allow\" adds to My Devices)",
+        ),
+        Kind::Terminal { trusted: false, via_code: true } => tr(
+            "临时设备 · 经连接码 · 10 分钟内免重复确认",
+            "Temporary device · via code · 10 min idle grace",
+        ),
+        Kind::Terminal { trusted: false, via_code: false } => tr(
+            "临时设备 · 来自局域网 · 10 分钟内免重复确认",
+            "Temporary device · on LAN · 10 min idle grace",
         ),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
@@ -151,7 +166,7 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
     let always = tr("始终允许", "Always Allow");
     // Only a remembered device can become "my device"; a temporary one is
     // remembered first.
-    let buttons = if kind == Kind::Trusted {
+    let buttons = if matches!(kind, Kind::Trusted | Kind::Terminal { trusted: true, .. }) {
         format!("{{{}, {}, {}}}", quote(deny), quote(always), quote(allow))
     } else {
         format!("{{{}, {}}}", quote(deny), quote(allow))

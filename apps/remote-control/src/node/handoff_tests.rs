@@ -1042,13 +1042,16 @@ fn idle_linger_yields_to_auto_accept_device_only() {
     let a = id(1);
     let b = id(2);
     // An active session cannot use the idle-LINGER path.
-    assert!(!can_yield_idle_hosting(a, 1, b, true));
-    // Idle LINGER (uses == 0) does NOT yield to non-auto-accept devices.
-    assert!(!can_yield_idle_hosting(a, 0, b, false));
+    assert!(!can_yield_idle_hosting(a, 1, b, true, false));
+    assert!(!can_yield_idle_hosting(a, 1, b, false, true));
+    // Desktop idle LINGER (uses == 0, term_granted == false) does NOT yield to non-auto-accept devices.
+    assert!(!can_yield_idle_hosting(a, 0, b, false, false));
     // Idle LINGER (uses == 0) yields immediately to another saved auto-accept device.
-    assert!(can_yield_idle_hosting(a, 0, b, true));
+    assert!(can_yield_idle_hosting(a, 0, b, true, false));
+    // Idle non-auto-accept terminal grace (term_granted == true) yields to any incoming device.
+    assert!(can_yield_idle_hosting(a, 0, b, false, true));
     // Same device uses the normal re-entry arm rather than yielding.
-    assert!(!can_yield_idle_hosting(a, 0, a, true));
+    assert!(!can_yield_idle_hosting(a, 0, a, true, true));
 }
 
 /// Regression test: once A tells B it was deleted via `REFUSE_FORGOTTEN`
@@ -1291,7 +1294,7 @@ fn revoke_between_admission_and_registration_cuts_only_the_current_device() -> R
                 st.store.add(peer).auto_accept = true;
                 st.peers.entry(peer).or_insert_with(Peer::new).running = true;
                 st.hosting = Some(Hosting {
-                    id: peer, name: String::new(), uses: 1, idle_since: None, cut: token.clone(),
+                    id: peer, name: String::new(), uses: 1, idle_since: None, term_granted: false, cut: token.clone(),
                 });
                 assert!(can_register(&st, peer, &token));
                 assert!(!can_register(&st, other, &token));
@@ -1835,10 +1838,29 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
                 assert_eq!(check_access(&st, &removed, Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
                 assert_eq!(check_access(&st, &id(96), Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
             }
-            for access in [Access::Shell, Access::Command, Access::AdminWrite] {
-                assert_eq!(check_access(&st, &paired, access, || true), Err(net::CLOSE_LOCKED));
-                assert_eq!(check_access(&st, &removed, access, || true), Err(net::CLOSE_NOT_MET));
-                assert_eq!(check_access(&st, &id(96), access, || true), Err(net::CLOSE_NOT_MET));
+            // AdminWrite strictly requires auto_accept on every platform.
+            assert_eq!(check_access(&st, &paired, Access::AdminWrite, || true), Err(net::CLOSE_LOCKED));
+            assert_eq!(check_access(&st, &removed, Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));
+            assert_eq!(check_access(&st, &id(96), Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));
+            assert_eq!(check_access(&st, &allowed, Access::AdminWrite, || false).is_ok(), lock_control);
+            assert_eq!(check_access(&st, &allowed, Access::AdminWrite, || true), Ok(()));
+
+            for access in [Access::Shell, Access::Command] {
+                #[cfg(win_mac_desktop)]
+                {
+                    // Trusted & temporary devices may enter the consent/reuse flow when unlocked,
+                    // but are always rejected when locked (even if lock_control is on).
+                    assert_eq!(check_access(&st, &paired, access, || true), Ok(()));
+                    assert_eq!(check_access(&st, &paired, access, || false), Err(net::CLOSE_LOCKED));
+                    assert_eq!(check_access(&st, &id(96), access, || true), Ok(()));
+                    assert_eq!(check_access(&st, &id(96), access, || false), Err(net::CLOSE_LOCKED));
+                }
+                #[cfg(not(win_mac_desktop))]
+                {
+                    assert_eq!(check_access(&st, &paired, access, || true), Err(net::CLOSE_LOCKED));
+                    assert_eq!(check_access(&st, &removed, access, || true), Err(net::CLOSE_NOT_MET));
+                    assert_eq!(check_access(&st, &id(96), access, || true), Err(net::CLOSE_NOT_MET));
+                }
                 assert_eq!(check_access(&st, &allowed, access, || false).is_ok(), lock_control);
                 assert_eq!(check_access(&st, &allowed, access, || true), Ok(()));
                 #[cfg(not(feature = "desktop"))]
@@ -1847,6 +1869,9 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
                     assert_eq!(check_access(&st, &allowed, access, headless), Ok(()));
                 }
                 st.store.get_mut(&allowed).unwrap().auto_accept = false;
+                #[cfg(win_mac_desktop)]
+                assert_eq!(check_access(&st, &allowed, access, || false), Err(net::CLOSE_LOCKED));
+                #[cfg(not(win_mac_desktop))]
                 assert_eq!(check_access(&st, &allowed, access, || true), Err(net::CLOSE_LOCKED));
                 st.store.get_mut(&allowed).unwrap().auto_accept = true;
             }

@@ -41,7 +41,7 @@ EOF
 - **Timeouts & Exit Codes**: Default timeout is 120s (`--timeout 0` for unlimited). Exit `124` = timed out (partial output preserved); `255` = local/connection error; otherwise matches the remote command's exit code.
 - **Background Jobs**: Use `--detach` for builds, servers, or long-running tasks. It returns `pid=<PID>` and `log=<path>` immediately without killing the process on disconnect; inspect logs later with a normal `exec`.
 - **Token Saving**: Pass `--max-output <bytes>` (e.g. `32768`) on noisy commands to keep head + tail cleanly truncated. Pass `--json` for structured `{exit_code, timed_out, duration_ms, stdout, stderr, truncated}`.
-- **Permissions**: Commands run as the logged-in user by default (safe); pass `--admin` only when elevation is genuinely required (Windows service mode + host allows `ai-admin`; not supported on macOS/Unix hosts). My PC devices run immediately even when locked; trusted devices prompt once (60s grace).
+- **Permissions**: Commands run as the logged-in user by default (safe); pass `--admin` only when elevation is genuinely required (My PC device + Windows service mode + host allows `ai-admin`; not supported on macOS/Unix hosts). My PC devices run immediately even when locked; trusted and temporary devices prompt once on the host (10-minute idle grace, non-admin only, revoked on lock or disconnect).
 
 ## 3. Copy Files (`cp`)
 

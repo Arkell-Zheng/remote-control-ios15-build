@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const LINGER: Duration = Duration::from_secs(60);
+pub(super) const TERM_LINGER: Duration = Duration::from_secs(600);
 
 // Each admission retains the exact slot it acquired. A disconnected worker
 // may finish after a replacement, even one with the same device ID.
@@ -180,9 +181,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     let allow_preempt = manual_primary_request(&hello.0);
     let (name, auto_accept, token, new_slot) = match admit_inner(
-        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt,
+        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt, false,
     ).await {
-        Ok(a) => a,
+        Ok(Some(a)) => a,
+        Ok(None) => return,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
             conn.close(code.into(), b"refused");
@@ -1203,9 +1205,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let access = Access::terminal(open.what);
-    let (name, _, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false).await {
-            Ok(a) => a,
+    let (name, auto_accept, token, _) =
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false, open.is_elevated()).await {
+            Ok(Some(a)) => a,
+            Ok(None) => return,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
                 return conn.close(code.into(), b"refused");
@@ -1219,10 +1222,13 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         send: iroh::endpoint::SendStream,
                         recv: iroh::endpoint::RecvStream,
                         name: String,
+                        auto_accept: bool,
                         token: HostingToken,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell };
+        let guard = HostingUseGuard {
+            sh: sh.clone(), active, token, linger: open.what != term::What::Shell || !auto_accept,
+        };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
@@ -1235,7 +1241,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                     return;
                 }
                 host::track(&conn);
-                st.settings.ai_admin
+                auto_accept && st.settings.ai_admin
             };
             log!(
                 "{name} ({}): {what:?}{}",
@@ -1263,7 +1269,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
 
     // `admit_inner` already acquired the first hosting use for `open`.
-    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, active.clone());
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, auto_accept, token, active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
     // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
@@ -1285,17 +1291,18 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         if let Some(open2) = open2 {
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, _, token, _) = match admit_inner(
+                            let (name, auto_accept, token, _) = match admit_inner(
                                 &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false,
+                                Access::terminal(open2.what), false, open2.is_elevated(),
                             ).await {
-                                Ok(a) => a,
+                                Ok(Some(a)) => a,
+                                Ok(None) => continue,
                                 Err(code) => {
                                     conn.close(code.into(), b"terminal access refused");
                                     break;
                                 }
                             };
-                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, token, active.clone());
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, auto_accept, token, active.clone());
                         }
                     }
                     Ok(Err(_)) => break,
@@ -1350,14 +1357,38 @@ pub(super) async fn unlock_check(_sh: &Shared, _access: Access) -> impl Fn() -> 
     { || true }
 }
 
+async fn send_admin_denied(send: &mut iroh::endpoint::SendStream) {
+    let msg = crate::i18n::tr(
+        "仅「我的设备」支持 --admin 管理员提权",
+        "Only \"My Devices\" allow --admin elevation",
+    );
+    let _ = term::write_frame(send, term::ERROR, msg.as_bytes()).await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+}
+
 // Check before consulting any current session, LINGER slot or service handoff.
 pub(super) fn check_access(
     st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool,
 ) -> Result<(), u32> {
     match access {
-        Access::Shell | Access::Command | Access::AdminWrite => {
+        Access::AdminWrite => {
             let saved = st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
             if !saved.auto_accept { return Err(net::CLOSE_LOCKED); }
+        }
+        Access::Shell | Access::Command => {
+            if !st.store.get(device).is_some_and(|d| d.auto_accept) {
+                #[cfg(win_mac_desktop)]
+                {
+                    if !unlocked() { return Err(net::CLOSE_LOCKED); }
+                    return Ok(());
+                }
+                #[cfg(not(win_mac_desktop))]
+                {
+                    st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
+                    return Err(net::CLOSE_LOCKED);
+                }
+            }
         }
         #[cfg(linux_desktop)]
         Access::Desktop => return st.store.get(device).map(|_| ()).ok_or(net::CLOSE_NOT_MET),
@@ -1398,6 +1429,9 @@ enum Admitted {
     /// The local user decides.
     #[cfg(win_mac_desktop)]
     Ask(Kind, String, Option<watch::Receiver<bool>>),
+    /// Non-auto-accept device requested `--admin`.
+    #[cfg(win_mac_desktop)]
+    AdminDenied,
 }
 
 async fn admit_inner(
@@ -1408,7 +1442,8 @@ async fn admit_inner(
     waiting: &[u8],
     access: Access,
     allow_preempt: bool,
-) -> Result<(String, bool, HostingToken, bool), u32> {
+    elevated: bool,
+) -> Result<Option<(String, bool, HostingToken, bool)>, u32> {
     #[cfg(win_mac_desktop)]
     let prompt;
     let desktop_shown;
@@ -1421,6 +1456,10 @@ async fn admit_inner(
             return Err(net::CLOSE_NOT_MET);
         }
         if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
+        #[cfg(win_mac_desktop)]
+        if !desktop_shown() && st.hosting.as_ref().is_some_and(|h| h.term_granted && h.uses == 0) {
+            st.hosting = None;
+        }
         check_access(&st, &device, access, desktop_shown)?;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
@@ -1432,10 +1471,12 @@ async fn admit_inner(
         let mut yielded_from = None;
         match &st.hosting {
             Some(h) if h.id != device => {
-                if can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
-                    log!("yielding idle LINGER for {} to auto-accept device {name} ({})", h.name, device.fmt_short());
-                    yielded_from = Some(h.id);
-                    st.hosting = None;
+                if can_yield_idle_hosting(h.id, h.uses, device, auto_accept, h.term_granted) {
+                    if auto_accept {
+                        log!("yielding idle LINGER for {} to auto-accept device {name} ({})", h.name, device.fmt_short());
+                        yielded_from = Some(h.id);
+                        st.hosting = None;
+                    }
                 } else if can_preempt_active_hosting(h.id, h.uses, st.active_terms, device, auto_accept, allow_preempt) {
                     let old = st.hosting.take().unwrap();
                     old.cut.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1458,17 +1499,20 @@ async fn admit_inner(
                 log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             }
             let token = start_hosting(sh, &mut st, device, &shown, access);
+            if let Some(h) = st.hosting.as_mut() {
+                h.term_granted = false;
+            }
             break 'locked Admitted::Auto { shown, token, new_slot, yielded_from, evicted };
         }
         // Linux paired devices reach the local approval UI, not an implicit
         // grant. This branch is unreachable for a non-auto terminal.
         #[cfg(not(win_mac_desktop))]
         {
-            let _ = (conn, send, waiting);
+            let _ = (conn, send, waiting, elevated);
             #[cfg(linux_desktop)]
             if access == Access::Desktop && listed.is_some() {
                 let token = start_hosting(sh, &mut st, device, &name, access);
-                return Ok((name, auto_accept, token, new_slot));
+                return Ok(Some((name, auto_accept, token, new_slot)));
             }
             return Err(net::CLOSE_LOCKED);
         }
@@ -1476,6 +1520,14 @@ async fn admit_inner(
         {
             if !desktop_shown() {
                 return Err(net::CLOSE_LOCKED);
+            }
+            let is_term = matches!(access, Access::Shell | Access::Command);
+            if is_term && st.hosting.as_ref().is_some_and(|h| h.id == device && h.term_granted) {
+                if elevated {
+                    break 'locked Admitted::AdminDenied;
+                }
+                let token = start_hosting(sh, &mut st, device, &name, access);
+                return Ok(Some((name, false, token, false)));
             }
             let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
                 Met::Lan => sh.lan_open(&st),
@@ -1496,20 +1548,31 @@ async fn admit_inner(
                 })
             });
             let kind = match (&listed, met) {
+                (Some(_), _) if is_term => Kind::Terminal { trusted: true, via_code: false },
                 (Some(_), _) => Kind::Trusted,
+                (None, Some(m)) if is_term => Kind::Terminal { trusted: false, via_code: m == Met::Code },
                 (None, Some(m)) => Kind::New { via_code: m == Met::Code },
                 (None, None) => return Err(net::CLOSE_NOT_MET),
             };
+            if elevated {
+                break 'locked Admitted::AdminDenied;
+            }
             if st.asking.is_some() {
                 return Err(net::CLOSE_BUSY);
             }
             st.asking = Some(name.clone());
-            let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+            let visibility = (listed.is_none() && met == Some(Met::Lan)).then(|| sh.lan_visibility.subscribe());
             Admitted::Ask(kind, name, visibility)
         }
     };
     match admitted {
         // Never hold admission while the local user decides.
+        #[cfg(win_mac_desktop)]
+        Admitted::AdminDenied => {
+            drop(_admission);
+            send_admin_denied(send).await;
+            return Ok(None);
+        }
         #[cfg(win_mac_desktop)]
         Admitted::Ask(kind, name, visibility) => {
             drop(_admission);
@@ -1558,7 +1621,7 @@ async fn admit_inner(
                     return Err(net::CLOSE_DISCONNECTED);
                 }
             }
-            return Ok((shown, true, token, new_slot));
+            return Ok(Some((shown, true, token, new_slot)));
         }
     }
     #[cfg(win_mac_desktop)]
@@ -1606,13 +1669,24 @@ async fn admit_inner(
         if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
             return Err(net::CLOSE_NO_ANSWER);
         }
-        if st.hosting.as_ref().is_some_and(|h| h.id != device) {
-            return Err(net::CLOSE_BUSY);
+        if let Some(h) = &st.hosting && h.id != device {
+            if h.uses == 0 && h.term_granted {
+                st.hosting = None;
+            } else {
+                return Err(net::CLOSE_BUSY);
+            }
         }
         let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
         let new_slot = st.hosting.is_none();
         let token = start_hosting(sh, &mut st, device, &name, access);
-        Ok((name, auto_accept, token, new_slot))
+        if let Some(h) = st.hosting.as_mut() {
+            if auto_accept {
+                h.term_granted = false;
+            } else if matches!(access, Access::Shell | Access::Command) {
+                h.term_granted = true;
+            }
+        }
+        Ok(Some((name, auto_accept, token, new_slot)))
     }
 }
 
@@ -1639,9 +1713,12 @@ pub(super) fn should_prompt_remember_popup(lobby_ui_visible: bool, asking_busy: 
 
 /// An idle hosting slot (`uses == 0`, only keeping `LINGER` alive after an
 /// `exec`/copy or dropped session) yields immediately when another saved
-/// "my computer" (`auto_accept`) connects instead of returning `CLOSE_BUSY`.
-pub(super) fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, auto_accept: bool) -> bool {
-    host_id != incoming && uses == 0 && auto_accept
+/// "my computer" (`auto_accept`) connects, or when it is a non-auto-accept
+/// idle terminal grant (`term_granted`), instead of returning `CLOSE_BUSY`.
+pub(super) fn can_yield_idle_hosting(
+    host_id: EndpointId, uses: u32, incoming: EndpointId, auto_accept: bool, term_granted: bool,
+) -> bool {
+    host_id != incoming && uses == 0 && (auto_accept || term_granted)
 }
 
 pub(super) fn can_preempt_active_hosting(
@@ -1674,7 +1751,7 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
         ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
     };
     st.hosting = Some(Hosting {
-        id, name: name.to_string(), uses: 1, idle_since: None, cut: cut.clone(),
+        id, name: name.to_string(), uses: 1, idle_since: None, term_granted: false, cut: cut.clone(),
         #[cfg(win_mac_desktop)]
         _bar: bar,
     });
@@ -1697,10 +1774,10 @@ fn end_use(st: &mut St, token: &HostingToken, linger: bool) {
     }
 }
 
-/// Clears a hosting nothing uses any more (`LINGER` over, or 【断开】).
+/// Clears a hosting nothing uses any more (`LINGER` / `TERM_LINGER` over, or 【断开】).
 pub(super) fn hosting_over(st: &mut St) -> bool {
     let over = st.hosting.as_ref().is_some_and(|h| {
-        h.uses == 0 && (h.cut.load(std::sync::atomic::Ordering::SeqCst) || h.idle_since.is_none_or(|t| t.elapsed() >= LINGER))
+        h.uses == 0 && (h.cut.load(std::sync::atomic::Ordering::SeqCst) || h.idle_since.is_none_or(|t| t.elapsed() >= h.linger()))
     });
     if over {
         st.hosting = None;
@@ -1722,7 +1799,7 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     let peer = SecretKey::generate().public();
     // Inert native handle: no control bar windows are created by this test.
     let slot = || Hosting {
-        id: peer, name: String::new(), uses: 1, idle_since: None, cut: Default::default(),
+        id: peer, name: String::new(), uses: 1, idle_since: None, term_granted: false, cut: Default::default(),
         _bar: Default::default(),
     };
     let active = Arc::new(AtomicUsize::new(0));
@@ -1779,6 +1856,20 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     {
         let mut st = node.sh.st.lock().unwrap();
         st.hosting.as_mut().unwrap().idle_since = Some(Instant::now() - LINGER);
+        assert!(hosting_over(&mut st));
+        assert!(st.hosting.is_none());
+    }
+    // Non-auto-accept terminal consent stays alive across desktop LINGER and expires at TERM_LINGER.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let mut granted = slot();
+        granted.uses = 0;
+        granted.term_granted = true;
+        granted.idle_since = Some(Instant::now() - LINGER);
+        st.hosting = Some(granted);
+        assert!(!hosting_over(&mut st));
+        assert!(st.hosting.is_some());
+        st.hosting.as_mut().unwrap().idle_since = Some(Instant::now() - TERM_LINGER);
         assert!(hosting_over(&mut st));
         assert!(st.hosting.is_none());
     }

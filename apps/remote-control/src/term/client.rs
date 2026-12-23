@@ -201,8 +201,8 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
             Ok(Some((WAITING, _))) => eprintln!(
                 "{}\r",
                 tr(
-                    "等对方在弹窗里点【允许控制】……",
-                    "Waiting for the remote user to click \"Allow Control\" in the popup...",
+                    "等对方在弹窗里点【允许】……",
+                    "Waiting for the remote user to click \"Allow\" in the popup...",
                 )
             ),
             Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
@@ -368,10 +368,11 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             Ok(Some((WAITING, _))) => eprintln!(
                 "{}\r",
                 tr(
-                    "等对方在弹窗里点【允许控制】……",
-                    "Waiting for the remote user to click \"Allow Control\" in the popup...",
+                    "等对方在弹窗里点【允许】……",
+                    "Waiting for the remote user to click \"Allow\" in the popup...",
                 )
             ),
+            Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
             Ok(Some(_)) => {}
             Ok(None) => return Err(refused(&conn, &tr("对方结束了连接", "remote peer closed the connection"))),
             Err(e) => return Err(refused(&conn, &e)),

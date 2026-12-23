@@ -45,6 +45,8 @@ pub enum Kind {
     /// Not in the device list: met with a connection code, or on the LAN.
     New { via_code: bool },
     Trusted,
+    /// Terminal / Agent control request from a trusted or temporary device.
+    Terminal { trusted: bool, via_code: bool },
     /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
     Remember,
     Files,
@@ -622,6 +624,8 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         (Kind::Text, false) => format!("{} 想发送文字 · {} 秒后自动拒绝", p.name, p.left_s),
         (Kind::Files, true) => format!("{} wants to send files", p.name),
         (Kind::Files, false) => format!("{} 想给本机发送文件", p.name),
+        (Kind::Terminal { .. }, true) => format!("{} wants terminal / Agent control", p.name),
+        (Kind::Terminal { .. }, false) => format!("{} 请求终端 / Agent 控制本机", p.name),
         (_, true) => format!("{} wants to control this PC", p.name),
         (_, false) => format!("{} 请求控制本机", p.name),
     };
@@ -629,6 +633,18 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     c.text(&g.rect([PAD, 20.0, WIDTH - PAD, 40.25]), &heading, title, look.title, false);
     let what = match p.kind {
         Kind::Trusted => tr("信任设备", "Trusted device"),
+        Kind::Terminal { trusted: true, .. } => tr(
+            "信任设备 · 10 分钟内连续操作免重复确认",
+            "Trusted device · 10 min idle grace",
+        ),
+        Kind::Terminal { trusted: false, via_code: true } => tr(
+            "临时设备 · 经连接码 · 10 分钟内免重复确认",
+            "Temporary device · via code · 10 min idle grace",
+        ),
+        Kind::Terminal { trusted: false, via_code: false } => tr(
+            "临时设备 · 来自局域网 · 10 分钟内免重复确认",
+            "Temporary device · on LAN · 10 min idle grace",
+        ),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
         Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),

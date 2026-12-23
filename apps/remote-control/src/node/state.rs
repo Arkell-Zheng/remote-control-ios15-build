@@ -1,5 +1,5 @@
 use super::*;
-use super::hosting::{LINGER, hosting_over};
+use super::hosting::hosting_over;
 use super::relay::{map_urls, relays_of};
 
 const DISCOVERY_EVERY: Duration = Duration::from_secs(6);
@@ -555,11 +555,16 @@ fn next_housekeeping_deadline(sh: &Shared, st: &St) -> Option<Instant> {
     if let Some((_, _, deadline)) = st.handoff_host {
         push(deadline);
     }
-    if let Some(h) = &st.hosting
-        && h.uses == 0
-        && let Some(t) = h.idle_since
-    {
-        push(t + LINGER);
+    if let Some(h) = &st.hosting {
+        if h.uses == 0
+            && let Some(t) = h.idle_since
+        {
+            push(t + h.linger());
+        }
+        #[cfg(win_mac_desktop)]
+        if h.term_granted {
+            push(Instant::now() + Duration::from_secs(5));
+        }
     }
     if st.lobby_was_open
         && (sh.opts.service || st.lobby_window.is_some())
@@ -580,6 +585,13 @@ pub(super) async fn housekeeping(sh: Arc<Shared>) {
             return;
         }
         let _ = gen_rx.borrow_and_update();
+        #[cfg(win_mac_desktop)]
+        {
+            let term_peer = sh.st.lock().unwrap().hosting.as_ref().filter(|h| h.term_granted).map(|h| h.id);
+            if let Some(id) = term_peer && !super::hosting::desktop_unlocked() {
+                sh.disconnect_hosted_device(sh.st.lock().unwrap(), id);
+            }
+        }
         let (changed, deadline) = {
             let mut st = sh.st.lock().unwrap();
             st.codes.retain(|c| c.by.is_some() || c.made.elapsed() < CODE_KEEP);

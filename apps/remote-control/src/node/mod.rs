@@ -222,8 +222,16 @@ struct Hosting {
     _bar: ctlbar::Bar,
     uses: u32,
     idle_since: Option<Instant>,
+    /// Terminal/Agent consent granted for a non-auto-accept device (10 min idle grace).
+    term_granted: bool,
     /// 【断开】 was clicked: it ends as soon as nothing is running.
     cut: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Hosting {
+    fn linger(&self) -> Duration {
+        if self.term_granted { hosting::TERM_LINGER } else { hosting::LINGER }
+    }
 }
 
 struct St {
