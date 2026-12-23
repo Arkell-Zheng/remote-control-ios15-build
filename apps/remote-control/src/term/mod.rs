@@ -19,6 +19,10 @@ mod skill;
 pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts, shot, ui, windows};
 pub use gui::{GuiReq, format_ui_tree};
 #[cfg(feature = "desktop")]
+pub use gui::{GuiResp, MonitorInfo, UiNodeInfo, WindowInfo};
+#[cfg(all(feature = "desktop", any(windows, target_os = "linux")))]
+pub use gui::{downscale_bgra, encode_bgra_png};
+#[cfg(feature = "desktop")]
 pub use skill::{
     SkillState, SkillStates, SkillTarget, install_skill, install_skill_target, render_skill,
     skill_states, uninstall_skill_target, update_installed_skills,

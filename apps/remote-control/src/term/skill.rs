@@ -71,7 +71,7 @@ remote-control ui scroll <device> <x> <y> -360
 remote-control ui focus <device> --hwnd <HWND> [--vdisplay]
 ```
 
-- **Platform support**: Windows, macOS, and Linux clients (desktop or headless) can send `windows`, `shot`, and `ui` requests. Only Windows and macOS desktop hosts handle GUI requests. Linux hosts support `exec`, `cp`, and `shell`, but not GUI requests. `ui click --bg` is Windows-only; macOS hosts require Screen Recording and Accessibility permissions.
+- **Platform support**: Windows, macOS, and Linux clients (desktop or headless) can send `windows`, `shot`, and `ui` requests. Windows, macOS, and Linux desktop hosts (Wayland GNOME/KDE and native X11) handle GUI requests; headless Linux hosts support `exec`, `cp`, and `shell` only. `ui click --bg` is Windows-only; `--vdisplay` is Windows and macOS only; macOS hosts require Screen Recording and Accessibility permissions; Wayland hosts require one-time RemoteDesktop portal consent.
 - **UI tree first, screenshot as fallback**: Always run `windows` (with `--wait` after launching an app instead of sleeping) -> `ui tree` first (fast, low-token, exact coordinates & zero-focus `ui invoke` / `ui set-value`). Use `shot` (JPEG by default, ~4× smaller than PNG) only when the accessibility tree lacks labels (Electron/Canvas/popups) or to visually verify results, then inspect the saved image with your local image reader. `ui type` automatically uses clipboard paste + restore for long or multiline text (restores prior plain text only; `--raw-keys` forces per-key input).
 - **Virtual displays (`--vdisplay`)**: Virtual displays are supported on both Windows (SudoVDA) and macOS (native virtual display). Pass `--vdisplay` on `shot` / `ui` when a virtual display exists to move and capture the target window on the virtual display (on Windows this avoids disturbing the physical screen; on macOS foreground input still shares focus and pointer).
 - **Headless / locked hosts**: `exec` and `cp` work even when locked or headless; on GUI-capable hosts, `windows` reports `env: locked|headless`.
@@ -512,8 +512,8 @@ mod tests {
 
         let rendered = rendered_skill(Path::new("/usr/local/bin/remote-control"));
         assert!(rendered.contains("Windows, macOS, and Linux clients (desktop or headless) can send `windows`, `shot`, and `ui`"));
-        assert!(rendered.contains("Only Windows and macOS desktop hosts handle GUI requests"));
-        assert!(rendered.contains("Linux hosts support `exec`, `cp`, and `shell`, but not GUI requests"));
+        assert!(rendered.contains("Windows, macOS, and Linux desktop hosts"));
+        assert!(rendered.contains("headless Linux hosts support `exec`, `cp`, and `shell` only"));
         assert!(rendered.contains("`devices --json` is available only on Windows and macOS desktop clients"));
         assert!(rendered.contains("On Linux, `devices` prints tab-separated device ID, status, and name"));
         assert!(rendered.contains("zsh"));

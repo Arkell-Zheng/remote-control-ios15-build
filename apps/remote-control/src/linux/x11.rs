@@ -8,7 +8,7 @@ mod clipfiles_tests;
 #[path = "x11_image.rs"]
 mod image;
 #[path = "x11_input.rs"]
-mod controls;
+pub(crate) mod controls;
 
 use std::{
     cell::Cell,
@@ -79,7 +79,7 @@ pub(crate) fn viewer_lock_keys() -> Option<(u8, u8)> {
     (valid != 0).then_some((valid, mask))
 }
 
-fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
+pub(crate) fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
     let state = conn.screensaver_query_info(root)?.reply()?.state;
     ensure!(state == u8::from(screensaver::State::OFF) || state == u8::from(screensaver::State::DISABLED),
         Locked("X screen saver active"));

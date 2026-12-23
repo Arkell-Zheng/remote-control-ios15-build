@@ -306,7 +306,7 @@ impl KeyRouter {
 /// translates to macOS Command) and `ctrl` maps to `0xE05B` (which `mac/inject.rs`
 /// translates to macOS Control). When false (Windows host), `ctrl` is `0x1D` and
 /// `meta`/`cmd`/`win` is `0xE05B` (Win key).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub fn parse_key_combo(combo: &str, mac_host: bool) -> anyhow::Result<Vec<u16>> {
     let mut scans = Vec::new();
     for raw in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {

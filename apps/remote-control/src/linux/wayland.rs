@@ -21,7 +21,7 @@ mod capture;
 mod eis;
 #[cfg(feature = "wayland-host")]
 #[path = "portal.rs"]
-mod portal;
+pub(crate) mod portal;
 #[cfg(feature = "wayland-host")]
 #[path = "portal_clipboard.rs"]
 mod clipboard;
@@ -358,6 +358,7 @@ impl Job {
 }
 
 #[cfg(feature = "wayland-host")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     control: bool,
     frames: CaptureSink,
@@ -369,6 +370,7 @@ pub(crate) fn run(
     cursor_sync: tokio::sync::watch::Sender<crate::host::CursorSync>,
     target_fps: Arc<AtomicU32>,
     key: Arc<AtomicBool>,
+    _portal_lease: Option<Arc<portal::ViewerLease>>,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
     let mut job = Job {

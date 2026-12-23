@@ -15,7 +15,7 @@ use x11rb::{
 
 use crate::input::Event;
 
-pub(super) enum Delivery {
+pub(crate) enum Delivery {
     Applied,
     Rejected(&'static str),
 }
@@ -132,7 +132,7 @@ impl XkbLockMap {
     }
 }
 
-pub(super) struct Controls<'a> {
+pub(crate) struct Controls<'a> {
     conn: &'a RustConnection,
     root: u32,
     held: BTreeSet<(u8, u8)>,

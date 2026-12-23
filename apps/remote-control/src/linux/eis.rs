@@ -205,6 +205,51 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn region(&self) -> Option<(i32, i32, u32, u32)> {
+        let idx = self.find_device(DeviceCapability::PointerAbsolute)?;
+        let r = select_region(
+            self.devices[idx].dev.regions(),
+            self.stream_mapping_id.as_deref(),
+            self.stream_pos,
+            self.stream_size,
+        )?;
+        Some((r.x as i32, r.y as i32, r.width, r.height))
+    }
+
+    /// Moves the pointer to global compositor-logical coordinates without
+    /// applying physical-to-logical `Area::logical` rescaling (used by agent GUI).
+    pub(super) fn motion_absolute_logical(&mut self, gx: f64, gy: f64) -> Result<()> {
+        let idx = self.find_device(DeviceCapability::PointerAbsolute).context("no resumed EIS absolute pointer")?;
+        let regions = self.devices[idx].dev.regions();
+        let target = regions
+            .iter()
+            .find(|r| {
+                let x0 = f64::from(r.x);
+                let y0 = f64::from(r.y);
+                gx >= x0 && gx < x0 + f64::from(r.width) && gy >= y0 && gy < y0 + f64::from(r.height)
+            })
+            .or_else(|| {
+                select_region(
+                    regions,
+                    self.stream_mapping_id.as_deref(),
+                    self.stream_pos,
+                    self.stream_size,
+                )
+            })
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .or_else(|| self.stream_size.map(|(w, h)| (0, 0, w, h)))
+            .context("missing EIS pointer region")?;
+        let (rx, ry, rw, rh) = target;
+        ensure!(rw > 0 && rh > 0, "empty EIS pointer region");
+        let cx = gx.clamp(f64::from(rx), f64::from(rx) + f64::from(rw - 1));
+        let cy = gy.clamp(f64::from(ry), f64::from(ry) + f64::from(rh - 1));
+        let dev = self.ensure_emulating(idx).clone();
+        let ptr = dev.interface::<ei::PointerAbsolute>().context("missing ei_pointer_absolute")?;
+        ptr.motion_absolute(cx as f32, cy as f32);
+        self.frame(&dev);
+        Ok(())
+    }
+
     pub(super) fn motion_relative(&mut self, dx: f64, dy: f64) {
         let Some(idx) = self.find_device(DeviceCapability::Pointer) else { return };
         let dev = self.ensure_emulating(idx).clone();

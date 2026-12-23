@@ -456,6 +456,50 @@ struct Capture {
     failure: Rc<Cell<Option<anyhow::Error>>>,
 }
 
+fn buffer_area(buf: &pw::buffer::Buffer<'_>, format: &VideoInfoRaw) -> Result<Area> {
+    let crop = buf
+        .find_meta::<MetaVideoCrop>()
+        .map(|m| m.meta_region())
+        .filter(|m| m.is_valid())
+        .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height));
+    Area::new((format.size().width, format.size().height), crop)
+}
+
+fn has_valid_video_plane(buf: &mut pw::buffer::Buffer<'_>) -> Result<bool> {
+    let [plane] = buf.datas_mut() else {
+        return Err(anyhow!("expected a packed, single-plane PipeWire frame"));
+    };
+    let data_type = plane.type_();
+    ensure!(
+        matches!(data_type, DataType::MemPtr | DataType::MemFd | DataType::DmaBuf)
+            && !plane.as_raw().chunk.is_null(),
+        "invalid PipeWire video plane"
+    );
+    let chunk = plane.chunk();
+    Ok(chunk.size() > 0 && !chunk.flags().contains(ChunkFlags::CORRUPTED))
+}
+
+fn extract_frame(buf: &mut pw::buffer::Buffer<'_>, format: &VideoInfoRaw, area: Area, dst: Vec<u8>) -> Result<Frame> {
+    let [plane] = buf.datas_mut() else {
+        return Err(anyhow!("expected a packed, single-plane PipeWire frame"));
+    };
+    let data_type = plane.type_();
+    let chunk = plane.chunk();
+    let (offset, size, stride) = (chunk.offset() as usize, chunk.size() as usize, chunk.stride());
+    if data_type == DataType::DmaBuf {
+        let raw = plane.as_raw();
+        let map_len = (raw.maxsize as usize).max(offset.saturating_add(size));
+        let map = DmaBufMap::map_read(raw.fd as libc::c_int, map_len)?;
+        let src = map.as_slice().get(offset..offset + size).context("truncated PipeWire DMA-BUF chunk")?;
+        copy_pixels(dst, src, stride, format.format(), area)
+    } else {
+        let data = plane.data().context("PipeWire did not map a CPU buffer")?;
+        ensure!(!data.is_empty(), "empty PipeWire mapping");
+        let src = data[offset % data.len()..].get(..size).context("truncated PipeWire chunk")?;
+        copy_pixels(dst, src, stride, format.format(), area)
+    }
+}
+
 impl Capture {
     fn process(&mut self, stream: &pw::stream::Stream) -> Result<()> {
         let paused = (self.frames.paused)();
@@ -466,11 +510,7 @@ impl Capture {
         let mut latest_area: Option<Area> = None;
         while let Some(mut buf) = stream.dequeue_buffer() {
             let area = match &self.format {
-                Some(format) => {
-                    let crop = buf.find_meta::<MetaVideoCrop>().map(|m| m.meta_region())
-                        .filter(|m| m.is_valid()).map(|m| (m.position().x, m.position().y, m.size().width, m.size().height));
-                    Some(Area::new((format.size().width, format.size().height), crop)?)
-                }
+                Some(format) => Some(buffer_area(&buf, format)?),
                 None => None,
             };
             if let Some(meta) = buf.find_meta::<MetaCursor>() {
@@ -479,17 +519,7 @@ impl Capture {
             if paused || area.is_none() {
                 continue;
             }
-            let has_video = {
-                let [plane] = buf.datas_mut() else {
-                    return Err(anyhow!("expected a packed, single-plane PipeWire frame"));
-                };
-                let data_type = plane.type_();
-                ensure!(matches!(data_type, DataType::MemPtr | DataType::MemFd | DataType::DmaBuf)
-                    && !plane.as_raw().chunk.is_null(), "invalid PipeWire video plane");
-                let chunk = plane.chunk();
-                chunk.size() > 0 && !chunk.flags().contains(ChunkFlags::CORRUPTED)
-            };
-            if has_video {
+            if has_valid_video_plane(&mut buf)? {
                 latest_video = Some(buf);
                 latest_area = area;
             }
@@ -499,9 +529,6 @@ impl Capture {
         let Some(mut buf) = latest_video else { return Ok(()) };
         let area = latest_area.expect("area computed when format is present");
         self.cursor.note_monitors(area);
-        let [plane] = buf.datas_mut() else { return Err(anyhow!("expected a packed, single-plane PipeWire frame")) };
-        let data_type = plane.type_();
-        let chunk = plane.chunk();
         let fps = self.target_fps.load(Ordering::Relaxed).max(1);
         let now = Instant::now();
         if self.geometry.get() == Some(area) && !self.key.load(Ordering::Acquire)
@@ -511,19 +538,7 @@ impl Capture {
         }
         // Drop only raw frames when the encoder is behind, never encoded references.
         let Ok(slot) = self.frames.frames.try_reserve() else { return Ok(()) };
-        let (offset, size, stride) = (chunk.offset() as usize, chunk.size() as usize, chunk.stride());
-        let frame = if data_type == DataType::DmaBuf {
-            let raw = plane.as_raw();
-            let map_len = (raw.maxsize as usize).max(offset.saturating_add(size));
-            let map = DmaBufMap::map_read(raw.fd as libc::c_int, map_len)?;
-            let src = map.as_slice().get(offset..offset + size).context("truncated PipeWire DMA-BUF chunk")?;
-            copy_pixels(self.frames.pool.try_recv().unwrap_or_default(), src, stride, format.format(), area)?
-        } else {
-            let data = plane.data().context("PipeWire did not map a CPU buffer")?;
-            ensure!(!data.is_empty(), "empty PipeWire mapping");
-            let src = data[offset % data.len()..].get(..size).context("truncated PipeWire chunk")?;
-            copy_pixels(self.frames.pool.try_recv().unwrap_or_default(), src, stride, format.format(), area)?
-        };
+        let frame = extract_frame(&mut buf, format, area, self.frames.pool.try_recv().unwrap_or_default())?;
         self.last_frame = now;
         self.geometry.set(Some(area));
         slot.send(frame);
@@ -591,6 +606,171 @@ pub(super) async fn run(
         ensure!(n >= 0 || n == -libc::EINTR, "PipeWire dispatch failed: {n}");
         if n == 0 { ready.clear_ready(); }
         tokio::task::yield_now().await;
+    }
+}
+
+/// Dedicated OS thread holding a `!Send` PipeWire core for on-demand single-frame
+/// screenshots in the pooled Wayland agent session (0% CPU while idle).
+pub(super) struct FrameGrabber {
+    tx: Option<std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<Frame>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameGrabber {
+    pub(super) fn spawn(fd: OwnedFd, node: u32) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Result<Frame>>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let thread = std::thread::Builder::new()
+            .name("pw-agent-grab".into())
+            .spawn(move || {
+                pw::init();
+                let init = (|| -> Result<_> {
+                    let main = pw::main_loop::MainLoopRc::new(None)?;
+                    let context = pw::context::ContextRc::new(&main, None)?;
+                    let core = context.connect_fd_rc(fd, None)?;
+                    Ok((main, context, core))
+                })();
+                let (main, _context, core) = match init {
+                    Ok(v) => {
+                        let _ = ready_tx.send(Ok(()));
+                        v
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Ok(reply) = rx.recv() {
+                    let res = grab_one_frame(&main, &core, node, std::time::Duration::from_secs(3));
+                    let _ = main.loop_().iterate(pw::loop_::Timeout::None);
+                    let _ = reply.send(res);
+                }
+            })
+            .context("spawn PipeWire frame grabber thread")?;
+        ready_rx.recv().context("PipeWire frame grabber exited during init")??;
+        Ok(Self { tx: Some(tx), thread: Some(thread) })
+    }
+
+    pub(super) async fn grab(&self) -> Result<Frame> {
+        let tx = self.tx.as_ref().context("PipeWire frame grabber closed")?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(reply_tx).map_err(|_| anyhow!("PipeWire frame grabber stopped"))?;
+        reply_rx.await.context("PipeWire frame grabber dropped reply")?
+    }
+}
+
+impl Drop for FrameGrabber {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn grab_one_frame(
+    main: &pw::main_loop::MainLoopRc,
+    core: &pw::core::CoreRc,
+    node: u32,
+    budget: std::time::Duration,
+) -> Result<Frame> {
+    struct GrabState {
+        format: Option<VideoInfoRaw>,
+        frame: Rc<Cell<Option<Frame>>>,
+        failure: Rc<Cell<Option<anyhow::Error>>>,
+    }
+
+    let stream = pw::stream::StreamBox::new(
+        core,
+        "Remote Control Agent Shot",
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Video",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Screen",
+        },
+    )?;
+    let frame_cell = Rc::new(Cell::new(None));
+    let failure = Rc::new(Cell::new(None));
+    let state = GrabState {
+        format: None,
+        frame: frame_cell.clone(),
+        failure: failure.clone(),
+    };
+    let _listener = stream
+        .add_local_listener_with_user_data(state)
+        .state_changed(|_, st, _, new| match new {
+            pw::stream::StreamState::Error(e) => st.failure.set(Some(anyhow!("PipeWire: {e}"))),
+            pw::stream::StreamState::Unconnected => st.failure.set(Some(anyhow!("PipeWire disconnected"))),
+            _ => {}
+        })
+        .param_changed(|stream, st, id, param| {
+            if id == ParamType::Format.as_raw() {
+                st.format = match param.map(|p| configure(stream, p)).transpose() {
+                    Ok(info) => info,
+                    Err(e) => {
+                        st.failure.set(Some(e));
+                        None
+                    }
+                };
+            }
+        })
+        .process(|stream, st| {
+            let mut latest_video = None;
+            let mut latest_area = None;
+            while let Some(mut buf) = stream.dequeue_buffer() {
+                let Some(format) = &st.format else { continue };
+                let area = match buffer_area(&buf, format) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        st.failure.set(Some(e));
+                        return;
+                    }
+                };
+                if matches!(has_valid_video_plane(&mut buf), Ok(true)) {
+                    latest_video = Some(buf);
+                    latest_area = Some(area);
+                }
+            }
+            let (Some(format), Some(mut buf), Some(area)) = (&st.format, latest_video, latest_area) else {
+                return;
+            };
+            match extract_frame(&mut buf, format, area, Vec::new()) {
+                Ok(f) => st.frame.set(Some(f)),
+                Err(e) => st.failure.set(Some(e)),
+            }
+        })
+        .register()?;
+
+    let [dmabuf_fmt, cpu_fmt] = formats(30)?;
+    let flags = pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS;
+    stream.connect(
+        Direction::Input,
+        Some(node),
+        flags,
+        &mut [
+            Pod::from_bytes(&dmabuf_fmt).context("PipeWire DMA-BUF format")?,
+            Pod::from_bytes(&cpu_fmt).context("PipeWire CPU format")?,
+        ],
+    )?;
+
+    let deadline = Instant::now() + budget;
+    let pw_fd = std::os::fd::AsRawFd::as_raw_fd(&main.loop_().fd());
+    loop {
+        let n = main.loop_().iterate(pw::loop_::Timeout::None);
+        if let Some(frame) = frame_cell.take() {
+            return Ok(frame);
+        }
+        if let Some(err) = failure.take() {
+            return Err(err);
+        }
+        ensure!(n >= 0 || n == -libc::EINTR, "PipeWire dispatch failed: {n}");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("timed out waiting for PipeWire screenshot frame"));
+        }
+        let wait_ms = remaining.as_millis().min(50) as libc::c_int;
+        let mut pfd = libc::pollfd { fd: pw_fd, events: libc::POLLIN, revents: 0 };
+        let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
     }
 }
 

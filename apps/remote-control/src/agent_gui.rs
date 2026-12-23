@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, RECT, WPARAM},
@@ -51,52 +50,7 @@ unsafe extern "system" {
     fn PrintWindow(hwnd: HWND, hdc_blt: windows::Win32::Graphics::Gdi::HDC, flags: u32) -> i32;
 }
 
-pub use crate::term::GuiReq;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MonitorInfo {
-    pub index: u8,
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub primary: bool,
-    pub is_virtual: bool,
-    pub slot: u8,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WindowInfo {
-    pub hwnd: u64,
-    pub title: String,
-    pub app_name: String,
-    pub monitor: u8,
-    pub minimized: bool,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UiNodeInfo {
-    pub id: String,
-    pub control_type: String,
-    pub name: String,
-    pub auto_id: String,
-    pub value: String,
-    pub rect: [i32; 4],
-    pub enabled: bool,
-    pub patterns: Vec<String>,
-    pub depth: usize,
-}
-
-/// Host execution result: JSON metadata + optional PNG binary payload (for `Shot`).
-pub struct GuiResp {
-    pub json: serde_json::Value,
-    pub binary: Option<Vec<u8>>,
-}
+pub use crate::term::{GuiReq, GuiResp, MonitorInfo, UiNodeInfo, WindowInfo};
 
 struct ComGuard(bool);
 impl ComGuard {
@@ -798,109 +752,15 @@ fn encode_bgra_jpeg_gdiplus(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<
     }
 }
 
-fn downscale_bgra(bgra: &[u8], sw: u32, sh: u32, max_width: u32) -> (Vec<u8>, u32, u32) {
-    let (ow, oh) = if max_width > 0 && sw > max_width {
-        let h = ((sh as u64 * max_width as u64) / sw as u64).max(1) as u32;
-        (max_width, h)
-    } else {
-        (sw, sh)
-    };
-    if ow == sw && oh == sh {
-        return (bgra.to_vec(), sw, sh);
-    }
-    let mut out = vec![0u8; (ow * oh * 4) as usize];
-    for y in 0..oh {
-        let sy0 = (y as u64 * sh as u64 / oh as u64) as u32;
-        let sy1 = (((y + 1) as u64 * sh as u64).div_ceil(oh as u64) as u32).min(sh).max(sy0 + 1);
-        for x in 0..ow {
-            let sx0 = (x as u64 * sw as u64 / ow as u64) as u32;
-            let sx1 = (((x + 1) as u64 * sw as u64).div_ceil(ow as u64) as u32).min(sw).max(sx0 + 1);
-            let (mut b_sum, mut g_sum, mut r_sum, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-            for sy in sy0..sy1 {
-                let row = (sy * sw) as usize;
-                for sx in sx0..sx1 {
-                    let idx = (row + sx as usize) * 4;
-                    b_sum += bgra[idx] as u64;
-                    g_sum += bgra[idx + 1] as u64;
-                    r_sum += bgra[idx + 2] as u64;
-                    cnt += 1;
-                }
-            }
-            let dst = ((y * ow + x) * 4) as usize;
-            out[dst] = (b_sum / cnt) as u8;
-            out[dst + 1] = (g_sum / cnt) as u8;
-            out[dst + 2] = (r_sum / cnt) as u8;
-            out[dst + 3] = 255;
-        }
-    }
-    (out, ow, oh)
-}
-
 fn encode_bgra_image(bgra: &[u8], sw: u32, sh: u32, max_width: u32, want_jpg: bool, quality: u8) -> Result<(Vec<u8>, &'static str, u32, u32)> {
-    let (scaled, ow, oh) = downscale_bgra(bgra, sw, sh, max_width);
+    let (scaled, ow, oh) = crate::term::downscale_bgra(bgra, sw, sh, max_width);
     if want_jpg
         && let Ok(jpg) = encode_bgra_jpeg_gdiplus(&scaled, ow, oh, quality)
     {
         return Ok((jpg, "jpg", ow, oh));
     }
-    let (png_bytes, ow, oh) = encode_bgra_png(&scaled, ow, oh, 0)?;
+    let (png_bytes, ow, oh) = crate::term::encode_bgra_png(&scaled, ow, oh, 0)?;
     Ok((png_bytes, "png", ow, oh))
-}
-
-// ---------------------------------------------------------------------------
-// GDI Capture & PNG Encoding (fast one-shot capture for Agent `shot`)
-// ---------------------------------------------------------------------------
-
-fn encode_bgra_png(bgra: &[u8], sw: u32, sh: u32, max_width: u32) -> Result<(Vec<u8>, u32, u32)> {
-    let (ow, oh) = if max_width > 0 && sw > max_width {
-        let h = ((sh as u64 * max_width as u64) / sw as u64).max(1) as u32;
-        (max_width, h)
-    } else {
-        (sw, sh)
-    };
-    let mut rgb = vec![0u8; (ow * oh * 3) as usize];
-    if ow == sw && oh == sh {
-        for i in 0..(sw * sh) as usize {
-            rgb[i * 3] = bgra[i * 4 + 2];
-            rgb[i * 3 + 1] = bgra[i * 4 + 1];
-            rgb[i * 3 + 2] = bgra[i * 4];
-        }
-    } else {
-        // Fast area-average downscale for crisp UI text legibility.
-        for y in 0..oh {
-            let sy0 = (y as u64 * sh as u64 / oh as u64) as u32;
-            let sy1 = (((y + 1) as u64 * sh as u64).div_ceil(oh as u64) as u32).min(sh).max(sy0 + 1);
-            for x in 0..ow {
-                let sx0 = (x as u64 * sw as u64 / ow as u64) as u32;
-                let sx1 = (((x + 1) as u64 * sw as u64).div_ceil(ow as u64) as u32).min(sw).max(sx0 + 1);
-                let (mut r_sum, mut g_sum, mut b_sum, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-                for sy in sy0..sy1 {
-                    let row = (sy * sw) as usize;
-                    for sx in sx0..sx1 {
-                        let idx = (row + sx as usize) * 4;
-                        b_sum += bgra[idx] as u64;
-                        g_sum += bgra[idx + 1] as u64;
-                        r_sum += bgra[idx + 2] as u64;
-                        cnt += 1;
-                    }
-                }
-                let dst = ((y * ow + x) * 3) as usize;
-                rgb[dst] = (r_sum / cnt) as u8;
-                rgb[dst + 1] = (g_sum / cnt) as u8;
-                rgb[dst + 2] = (b_sum / cnt) as u8;
-            }
-        }
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, ow, oh);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().context("png header")?;
-        writer.write_image_data(&rgb).context("png data")?;
-    }
-    Ok((out, ow, oh))
 }
 
 fn capture_rect_img(x: i32, y: i32, w: i32, h: i32, max_width: u32, want_jpg: bool, quality: u8) -> Result<(Vec<u8>, &'static str, u32, u32)> {
@@ -1292,7 +1152,7 @@ mod tests {
             px[2] = 240;
             px[3] = 255;
         }
-        let (png_bytes, ow, oh) = encode_bgra_png(&bgra, w, h, 200).unwrap();
+        let (png_bytes, ow, oh) = crate::term::encode_bgra_png(&bgra, w, h, 200).unwrap();
         assert_eq!((ow, oh), (200, 100));
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 

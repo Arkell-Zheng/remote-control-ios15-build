@@ -28,6 +28,7 @@ mod media;
 mod share;
 
 use consent::Approval;
+pub(crate) use consent::is_prompt_active;
 pub use consent::lobby_active;
 
 #[cfg(test)]
@@ -245,14 +246,14 @@ impl Drop for Lease {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Display {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Display {
     Wayland,
     X11,
 }
 
 impl Display {
-    fn current() -> Result<Self> {
+    pub(crate) fn current() -> Result<Self> {
         ensure!(
             unsafe { libc::geteuid() } != 0,
             "desktop sharing requires a logged-in non-root user"
@@ -378,6 +379,18 @@ pub async fn session(
         conn.close(proto::CLOSE_CAPTURE_FAILED.into(), reason.as_bytes());
         bail!(reason);
     }
+    #[cfg(feature = "wayland-host")]
+    let portal_lease = if matches!(display, Display::Wayland) {
+        match crate::wayland::portal::acquire_for_viewer().await {
+            Ok(lease) => Some(Arc::new(lease)),
+            Err(e) => {
+                conn.close(net::CLOSE_BUSY.into(), b"desktop portal busy");
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
     let allow_lock_wait = auto_accept && lock_control;
@@ -424,6 +437,8 @@ pub async fn session(
             display,
             control,
             clipboard,
+            #[cfg(feature = "wayland-host")]
+            portal_lease,
         },
     )
     .await;
@@ -446,6 +461,8 @@ struct Access {
     display: Display,
     control: bool,
     clipboard: bool,
+    #[cfg(feature = "wayland-host")]
+    portal_lease: Option<Arc<crate::wayland::portal::ViewerLease>>,
 }
 
 /// Runtime capability may be narrower than the requested grant. It can only
@@ -596,6 +613,8 @@ async fn run_media(
         let mut capture_settings = updates.clone();
         #[cfg(feature = "wayland-host")]
         let gate_c = gate.clone();
+        #[cfg(feature = "wayland-host")]
+        let portal_lease_c = access.portal_lease.clone();
         let local_clip_c = local_clip_tx.clone();
         let observed_c = observed_gen.clone();
         let report_c = response.clone();
@@ -615,6 +634,7 @@ async fn run_media(
                 cursor_c,
                 capture_fps,
                 capture_key,
+                portal_lease_c,
             ),
             Display::X11 => crate::x11::run(
                 control,
@@ -1525,6 +1545,8 @@ mod tests {
             display: Display::X11,
             control: true,
             clipboard: true,
+            #[cfg(feature = "wayland-host")]
+            portal_lease: None,
         };
         let mut pending = None;
 

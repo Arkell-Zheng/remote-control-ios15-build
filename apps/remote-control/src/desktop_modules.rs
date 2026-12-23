@@ -1,6 +1,7 @@
 // Desktop-only modules are declared at crate root alongside the shared node.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 #[cfg_attr(target_os = "macos", path = "mac/agent_gui.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/agent_gui.rs")]
 mod agent_gui;
 mod audio;
 #[cfg(windows)]

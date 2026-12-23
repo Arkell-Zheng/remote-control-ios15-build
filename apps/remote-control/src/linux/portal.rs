@@ -5,15 +5,15 @@ use std::{
     fs, io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ashpd::desktop::{
     PersistMode, Session, SessionPortal,
-    clipboard::Clipboard,
-    remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions},
+    clipboard::{Clipboard, SelectionOwnerChanged, SetSelectionOptions},
+    remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions, SelectedDevices},
     screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
 };
 use futures_util::StreamExt;
@@ -202,23 +202,7 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
     let restore = Restore::new(if clip.is_some() { "control-clipboard" } else { "control" });
     let session = desktop.create_session(Default::default()).await?;
     authorized(&session, &restore, login, stop, async {
-        let mut options = SelectDevicesOptions::default().set_devices(devices);
-        let prev = if desktop.version() >= 2 {
-            let saved = restore.read()?;
-            options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
-            saved.map(|(_, m)| m)
-        } else { None };
-        desktop.select_devices(&session, options).await?.response()?;
-        cast.select_sources(&session, sources(&cast).await?).await?.response()?;
-        if let Some(api) = &clip && api.request(&session, Default::default()).await.is_err() {
-            clip = None;
-        }
-        let grant = desktop.start(&session, None, Default::default()).await?.response()?;
-        if desktop.version() >= 2 {
-            let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
-            restore.replace(prev.as_ref(), next)?;
-        }
+        let grant = negotiate_control_session(&desktop, &cast, &session, &restore, &mut clip).await?;
         let stream = one(grant.streams())?;
         let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
         ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
@@ -543,6 +527,772 @@ impl Controller<'_> {
             let _ = self.send_button(code, false).await;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide PortalCoordinator & pooled Wayland agent_gui session
+// ---------------------------------------------------------------------------
+
+const AGENT_IDLE_TTL: Duration = Duration::from_secs(90);
+const VIEWER_PREEMPT_WAIT: Duration = Duration::from_millis(1500);
+
+pub(crate) struct CapturedFrame {
+    pub frame: crate::host::Frame,
+    pub logical_rect: (i32, i32, u32, u32),
+}
+
+async fn negotiate_control_session(
+    desktop: &RemoteDesktop,
+    cast: &Screencast,
+    session: &Session<RemoteDesktop>,
+    restore: &Restore,
+    clip: &mut Option<Clipboard>,
+) -> Result<SelectedDevices> {
+    let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
+    let mut options = SelectDevicesOptions::default().set_devices(devices);
+    let prev = if desktop.version() >= 2 {
+        let saved = restore.read()?;
+        options = options
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+        saved.map(|(_, m)| m)
+    } else {
+        None
+    };
+    desktop.select_devices(session, options).await?.response()?;
+    cast.select_sources(session, sources(cast).await?).await?.response()?;
+    if let Some(api) = clip.as_ref() && api.request(session, Default::default()).await.is_err() {
+        *clip = None;
+    }
+    let grant = desktop.start(session, None, Default::default()).await?.response()?;
+    if desktop.version() >= 2 {
+        let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
+        restore.replace(prev.as_ref(), next)?;
+    }
+    Ok(grant)
+}
+
+enum AgentOp {
+    GrabFrame(tokio::sync::oneshot::Sender<Result<CapturedFrame>>),
+    Click {
+        x: f64,
+        y: f64,
+        button_code: u32,
+        double: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta: i16,
+        horizontal: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    KeyCombo {
+        codes: Vec<u32>,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    TypeAscii {
+        text: String,
+        enter: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    PasteText {
+        text: String,
+        enter: bool,
+        reply: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+}
+
+#[derive(Clone)]
+struct AgentHandle {
+    id: u64,
+    tx: tokio::sync::mpsc::Sender<AgentOp>,
+}
+
+enum CoordState {
+    Idle,
+    Starting {
+        done: tokio::sync::watch::Receiver<bool>,
+    },
+    AgentPooled {
+        handle: AgentHandle,
+        preempt_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        done: tokio::sync::watch::Receiver<bool>,
+    },
+    ViewerActive,
+}
+
+static COORDINATOR: LazyLock<Mutex<CoordState>> = LazyLock::new(|| Mutex::new(CoordState::Idle));
+static NEXT_ACTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ViewerLease;
+
+impl Drop for ViewerLease {
+    fn drop(&mut self) {
+        let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, CoordState::ViewerActive) {
+            *st = CoordState::Idle;
+        }
+    }
+}
+
+/// Preempts any pooled Wayland agent session (within 1.5s) and marks the portal
+/// as owned by an interactive viewer until the returned lease is dropped.
+pub(crate) async fn acquire_for_viewer() -> Result<ViewerLease> {
+    let deadline = Instant::now() + VIEWER_PREEMPT_WAIT;
+    loop {
+        let mut wait_done = {
+            let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *st {
+                CoordState::Idle => {
+                    *st = CoordState::ViewerActive;
+                    return Ok(ViewerLease);
+                }
+                CoordState::ViewerActive => bail!("another interactive viewer session owns the portal"),
+                CoordState::AgentPooled { preempt_tx, done, .. } => {
+                    if let Some(tx) = preempt_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    done.clone()
+                }
+                CoordState::Starting { done } => done.clone(),
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("Wayland portal is busy starting an agent session");
+        }
+        let _ = timeout(remaining, wait_done.wait_for(|&done| done)).await;
+    }
+}
+
+enum AgentBackend {
+    Eis(eis::Client),
+    Dbus {
+        desktop: RemoteDesktop,
+        node: u32,
+        origin: (i32, i32),
+        logical: Option<(u32, u32)>,
+    },
+}
+
+struct AgentActor {
+    actor_id: u64,
+    session: Session<RemoteDesktop>,
+    restore: Restore,
+    login: Login,
+    grabber: capture::FrameGrabber,
+    backend: AgentBackend,
+    clip: Option<Clipboard>,
+    logical_fallback: (i32, i32, u32, u32),
+    op_rx: tokio::sync::mpsc::Receiver<AgentOp>,
+    preempt_rx: tokio::sync::oneshot::Receiver<()>,
+    actor_done: tokio::sync::watch::Sender<bool>,
+}
+
+async fn get_or_start_agent() -> Result<AgentHandle> {
+    enum Step {
+        Retry,
+        WaitDone(tokio::sync::watch::Receiver<bool>),
+        WaitReady(tokio::sync::oneshot::Receiver<Result<AgentHandle>>),
+    }
+
+    loop {
+        let step = {
+            let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+            match &*st {
+                CoordState::AgentPooled { handle, .. } if !handle.tx.is_closed() => {
+                    return Ok(handle.clone());
+                }
+                CoordState::AgentPooled { .. } => {
+                    *st = CoordState::Idle;
+                    Step::Retry
+                }
+                CoordState::ViewerActive => {
+                    bail!("interactive remote desktop viewer is active; portal-backed GUI actions are unavailable");
+                }
+                CoordState::Starting { done } => Step::WaitDone(done.clone()),
+                CoordState::Idle => {
+                    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                    *st = CoordState::Starting { done: done_rx };
+                    // Dedicated current_thread runtime thread:
+                    // 1. Non-cancellable so client disconnect during portal Start
+                    //    never burns the single-use restore_token.
+                    // 2. Owns !Send `eis::Client` (`reis::ei::Callback`) cleanly.
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("rc-agent-portal".into())
+                        .spawn(move || run_agent_portal_thread(done_tx, ready_tx));
+                    if let Err(e) = spawn_res {
+                        if matches!(*st, CoordState::Starting { .. }) {
+                            *st = CoordState::Idle;
+                        }
+                        bail!("spawn Wayland agent portal thread: {e}");
+                    }
+                    Step::WaitReady(ready_rx)
+                }
+            }
+        };
+        match step {
+            Step::Retry => {}
+            Step::WaitDone(mut done) => {
+                let _ = done.wait_for(|&v| v).await;
+            }
+            Step::WaitReady(ready_rx) => {
+                return ready_rx.await.context("Wayland agent portal thread exited unexpectedly")?;
+            }
+        }
+    }
+}
+
+fn run_agent_portal_thread(
+    start_done: tokio::sync::watch::Sender<bool>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<AgentHandle>>,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            reset_starting_to_idle(&start_done);
+            let _ = ready_tx.send(Err(anyhow::anyhow!("agent portal runtime: {e}")));
+            return;
+        }
+    };
+    rt.block_on(async move {
+        let (handle, preempt_tx, actor_done_rx, actor) = match start_agent_session_inner().await {
+            Ok(v) => v,
+            Err(e) => {
+                reset_starting_to_idle(&start_done);
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        {
+            let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+            *st = CoordState::AgentPooled {
+                handle: handle.clone(),
+                preempt_tx: Some(preempt_tx),
+                done: actor_done_rx,
+            };
+        }
+        start_done.send_replace(true);
+        let _ = ready_tx.send(Ok(handle));
+
+        actor.run().await;
+    });
+}
+
+fn reset_starting_to_idle(start_done: &tokio::sync::watch::Sender<bool>) {
+    let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*st, CoordState::Starting { .. }) {
+        *st = CoordState::Idle;
+    }
+    drop(st);
+    start_done.send_replace(true);
+}
+
+async fn start_agent_session_inner() -> Result<(
+    AgentHandle,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::watch::Receiver<bool>,
+    AgentActor,
+)> {
+    let login = timeout(Duration::from_secs(5), Login::connect()).await??;
+    ensure!(timeout(Duration::from_secs(5), login.active()).await??, super::Locked("desktop locked or inactive"));
+
+    let bus = zbus::Connection::session().await?;
+    let cast = Screencast::with_connection(bus.clone()).await?;
+    let desktop = RemoteDesktop::with_connection(bus.clone()).await?;
+    let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
+    ensure!(
+        desktop.available_device_types().await?.contains(devices),
+        "Wayland RemoteDesktop portal does not offer keyboard+pointer control"
+    );
+
+    let mut clip = Clipboard::with_connection(bus).await.ok().filter(|p| p.version() >= 1);
+    let restore = Restore::new(if clip.is_some() { "control-clipboard" } else { "control" });
+    let session = desktop.create_session(Default::default()).await?;
+
+    let init = async {
+        let grant = negotiate_control_session(&desktop, &cast, &session, &restore, &mut clip).await?;
+        ensure!(
+            grant.devices().contains(devices),
+            "Wayland RemoteDesktop portal did not grant keyboard and pointer control"
+        );
+        let stream = one(grant.streams())?;
+        let node = stream.pipe_wire_node_id();
+        let stream_pos = stream.position();
+        let stream_size = stream.size().and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32)));
+        let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
+        ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
+
+        let grabber = capture::FrameGrabber::spawn(fd, node)?;
+        let clip = clip.filter(|_| grant.is_clipboard_enabled());
+        let backend = if desktop.version() >= 2
+            && let Ok(eis_fd) = desktop.connect_to_eis(&session, Default::default()).await
+        {
+            let client = eis::Client::connect(eis_fd, stream.mapping_id(), stream_pos, stream_size).await?;
+            crate::log!("Agent portal input: EIS (node {node}, region {})", client.region_summary());
+            AgentBackend::Eis(client)
+        } else {
+            crate::log!("Agent portal input: D-Bus (node {node}, logical {stream_size:?})");
+            AgentBackend::Dbus {
+                desktop,
+                node,
+                origin: stream_pos.unwrap_or((0, 0)),
+                logical: stream_size,
+            }
+        };
+        let logical_fallback = (
+            stream_pos.map_or(0, |p| p.0),
+            stream_pos.map_or(0, |p| p.1),
+            stream_size.map_or(0, |s| s.0),
+            stream_size.map_or(0, |s| s.1),
+        );
+        Ok::<_, anyhow::Error>((grabber, backend, clip, logical_fallback))
+    }
+    .await;
+
+    let (grabber, backend, clip, logical_fallback) = match init {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = timeout(Duration::from_secs(1), session.close()).await;
+            return Err(e);
+        }
+    };
+
+    let actor_id = NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed);
+    let (op_tx, op_rx) = tokio::sync::mpsc::channel(16);
+    let (preempt_tx, preempt_rx) = tokio::sync::oneshot::channel();
+    let (actor_done_tx, actor_done_rx) = tokio::sync::watch::channel(false);
+
+    Ok((
+        AgentHandle { id: actor_id, tx: op_tx },
+        preempt_tx,
+        actor_done_rx,
+        AgentActor {
+            actor_id,
+            session,
+            restore,
+            login,
+            grabber,
+            backend,
+            clip,
+            logical_fallback,
+            op_rx,
+            preempt_rx,
+            actor_done: actor_done_tx,
+        },
+    ))
+}
+
+impl AgentActor {
+    async fn run(mut self) {
+        let closed_stream = self.session.receive_closed().await.ok();
+        let mut closed_stream = closed_stream.map(Box::pin);
+        let login_revoked = self.login.revoked();
+        tokio::pin!(login_revoked);
+        let idle = sleep(AGENT_IDLE_TTL);
+        tokio::pin!(idle);
+
+        loop {
+            let op = tokio::select! {
+                biased;
+                res = async {
+                    let AgentBackend::Eis(c) = &mut self.backend else { unreachable!() };
+                    c.pump().await
+                }, if matches!(self.backend, AgentBackend::Eis(_)) => {
+                    if let Err(e) = res {
+                        crate::log!("Agent portal EIS ended: {e:#}");
+                        break;
+                    }
+                    continue;
+                }
+                _ = async { closed_stream.as_mut().unwrap().next().await }, if closed_stream.is_some() => {
+                    if let Ok(Some(meta)) = self.restore.metadata() {
+                        let _ = self.restore.discard(&meta);
+                    }
+                    crate::log!("Agent portal session closed by compositor");
+                    break;
+                }
+                res = &mut login_revoked => {
+                    crate::log!("Agent portal session ended on lock/inactive: {res:?}");
+                    break;
+                }
+                _ = &mut self.preempt_rx => {
+                    crate::log!("Agent portal session preempted by interactive viewer");
+                    break;
+                }
+                _ = &mut idle => {
+                    crate::log!("Agent portal session idle TTL expired");
+                    break;
+                }
+                op = self.op_rx.recv() => match op {
+                    Some(op) => op,
+                    None => break,
+                },
+            };
+
+            idle.as_mut().reset(tokio::time::Instant::now() + AGENT_IDLE_TTL);
+            handle_agent_op(
+                &self.session,
+                &self.grabber,
+                &mut self.backend,
+                self.clip.as_ref(),
+                self.logical_fallback,
+                op,
+            )
+            .await;
+        }
+
+        drop(self.grabber);
+        let _ = timeout(Duration::from_secs(1), self.session.close()).await;
+        {
+            let mut st = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*st, CoordState::AgentPooled { handle, .. } if handle.id == self.actor_id) {
+                *st = CoordState::Idle;
+            }
+        }
+        self.actor_done.send_replace(true);
+    }
+}
+
+fn ensure_no_prompt() -> Result<()> {
+    ensure!(!crate::host::is_prompt_active(), "local consent prompt became active");
+    Ok(())
+}
+
+async fn handle_agent_op(
+    session: &Session<RemoteDesktop>,
+    grabber: &capture::FrameGrabber,
+    backend: &mut AgentBackend,
+    clip: Option<&Clipboard>,
+    logical_fallback: (i32, i32, u32, u32),
+    op: AgentOp,
+) {
+    match op {
+        AgentOp::GrabFrame(reply) => {
+            let res = grabber.grab().await.map(|frame| {
+                let logical_rect = match backend {
+                    AgentBackend::Eis(c) => c.region(),
+                    AgentBackend::Dbus { .. } => None,
+                }
+                .filter(|&(_, _, w, h)| w > 0 && h > 0)
+                .or_else(|| (logical_fallback.2 > 0 && logical_fallback.3 > 0).then_some(logical_fallback))
+                .unwrap_or((0, 0, frame.width, frame.height));
+                CapturedFrame { frame, logical_rect }
+            });
+            let _ = reply.send(res);
+        }
+        AgentOp::Click { x, y, button_code, double, reply } => {
+            let res = match ensure_no_prompt() {
+                Ok(()) => agent_click_inner(session, backend, x, y, button_code, double).await,
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+        AgentOp::Scroll { x, y, delta, horizontal, reply } => {
+            let res = match ensure_no_prompt() {
+                Ok(()) => agent_scroll_inner(session, backend, x, y, delta, horizontal).await,
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+        AgentOp::KeyCombo { codes, reply } => {
+            let res = match ensure_no_prompt() {
+                Ok(()) => agent_key_combo_inner(session, backend, &codes).await,
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+        AgentOp::TypeAscii { text, enter, reply } => {
+            let res = match ensure_no_prompt() {
+                Ok(()) => agent_type_ascii_inner(session, backend, &text, enter).await,
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+        AgentOp::PasteText { text, enter, reply } => {
+            let res = match ensure_no_prompt() {
+                Ok(()) => agent_paste_text_inner(session, backend, clip, &text, enter).await,
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
+        }
+    }
+}
+
+async fn agent_move_logical(session: &Session<RemoteDesktop>, backend: &mut AgentBackend, gx: f64, gy: f64) -> Result<()> {
+    ensure_no_prompt()?;
+    match backend {
+        AgentBackend::Eis(client) => client.motion_absolute_logical(gx, gy),
+        AgentBackend::Dbus { desktop, node, origin, logical } => {
+            let (lw, lh) = logical.context("missing portal logical stream size")?;
+            let lx = (gx - f64::from(origin.0)).clamp(0.0, f64::from(lw.saturating_sub(1)));
+            let ly = (gy - f64::from(origin.1)).clamp(0.0, f64::from(lh.saturating_sub(1)));
+            desktop.notify_pointer_motion_absolute(session, *node, lx, ly, Default::default()).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn agent_send_key(session: &Session<RemoteDesktop>, backend: &mut AgentBackend, code: u32, down: bool) -> Result<()> {
+    if down {
+        ensure_no_prompt()?;
+    }
+    match backend {
+        AgentBackend::Eis(client) => {
+            client.key(code, down);
+            Ok(())
+        }
+        AgentBackend::Dbus { desktop, .. } => {
+            let state = if down { KeyState::Pressed } else { KeyState::Released };
+            desktop.notify_keyboard_keycode(session, code as i32, state, Default::default()).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn agent_send_button(session: &Session<RemoteDesktop>, backend: &mut AgentBackend, code: u32, down: bool) -> Result<()> {
+    if down {
+        ensure_no_prompt()?;
+    }
+    match backend {
+        AgentBackend::Eis(client) => {
+            client.button(code, down);
+            Ok(())
+        }
+        AgentBackend::Dbus { desktop, .. } => {
+            let state = if down { KeyState::Pressed } else { KeyState::Released };
+            desktop.notify_pointer_button(session, code as i32, state, Default::default()).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn agent_click_inner(
+    session: &Session<RemoteDesktop>,
+    backend: &mut AgentBackend,
+    x: f64,
+    y: f64,
+    button_code: u32,
+    double: bool,
+) -> Result<()> {
+    agent_move_logical(session, backend, x, y).await?;
+    sleep(Duration::from_millis(15)).await;
+    let count = if double { 2 } else { 1 };
+    for i in 0..count {
+        if i > 0 {
+            sleep(Duration::from_millis(40)).await;
+        }
+        agent_send_button(session, backend, button_code, true).await?;
+        sleep(Duration::from_millis(15)).await;
+        agent_send_button(session, backend, button_code, false).await?;
+    }
+    Ok(())
+}
+
+async fn agent_scroll_inner(
+    session: &Session<RemoteDesktop>,
+    backend: &mut AgentBackend,
+    x: f64,
+    y: f64,
+    delta: i16,
+    horizontal: bool,
+) -> Result<()> {
+    agent_move_logical(session, backend, x, y).await?;
+    sleep(Duration::from_millis(15)).await;
+    ensure_no_prompt()?;
+    match backend {
+        AgentBackend::Eis(client) => {
+            let (dx, dy) = if horizontal { (i32::from(delta), 0) } else { (0, -i32::from(delta)) };
+            client.scroll_discrete(dx, dy);
+        }
+        AgentBackend::Dbus { desktop, .. } => {
+            if delta != 0 {
+                let q = i32::from(delta) / 120;
+                let steps = if q != 0 { q } else { i32::from(delta.signum()) };
+                let (axis, val) = if horizontal { (Axis::Horizontal, steps) } else { (Axis::Vertical, -steps) };
+                desktop.notify_pointer_axis_discrete(session, axis, val, Default::default()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn agent_key_combo_inner(
+    session: &Session<RemoteDesktop>,
+    backend: &mut AgentBackend,
+    codes: &[u32],
+) -> Result<()> {
+    for &c in codes {
+        agent_send_key(session, backend, c, true).await?;
+    }
+    sleep(Duration::from_millis(15)).await;
+    for &c in codes.iter().rev() {
+        agent_send_key(session, backend, c, false).await?;
+    }
+    Ok(())
+}
+
+async fn agent_type_ascii_inner(
+    session: &Session<RemoteDesktop>,
+    backend: &mut AgentBackend,
+    text: &str,
+    enter: bool,
+) -> Result<()> {
+    for b in text.bytes() {
+        ensure_no_prompt()?;
+        match backend {
+            AgentBackend::Eis(client) => client.text_ascii(u32::from(b)),
+            AgentBackend::Dbus { desktop, .. } => {
+                desktop.notify_keyboard_keysym(session, i32::from(b), KeyState::Pressed, Default::default()).await?;
+                desktop.notify_keyboard_keysym(session, i32::from(b), KeyState::Released, Default::default()).await?;
+            }
+        }
+    }
+    if enter {
+        sleep(Duration::from_millis(25)).await;
+        agent_key_combo_inner(session, backend, &[28]).await?;
+    }
+    Ok(())
+}
+
+async fn agent_paste_text_inner(
+    session: &Session<RemoteDesktop>,
+    backend: &mut AgentBackend,
+    clip: Option<&Clipboard>,
+    text: &str,
+    enter: bool,
+) -> Result<()> {
+    const KEY_LEFTCTRL: u32 = 29;
+    const KEY_V: u32 = 47;
+    const KEY_ENTER: u32 = 28;
+
+    let api = clip.context("Wayland portal clipboard is unavailable for pasting non-ASCII or long text")?;
+    ensure!(!text.is_empty() && text.len() <= clipboard::LIMIT && !text.contains('\0'), "invalid clipboard text");
+
+    let path: zbus::wire::OwnedObjectPath = serde_json::from_value(serde_json::to_value(session)?)?;
+    let mut signals = api.receive_all_signals().await?;
+
+    timeout(
+        clipboard::WAIT,
+        api.set_selection(session, SetSelectionOptions::default().set_mime_types(clipboard::TEXT)),
+    )
+    .await??;
+
+    // Wait briefly for compositor to acknowledge session ownership before Ctrl+V.
+    let owner_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let rem = owner_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            res = async {
+                let AgentBackend::Eis(c) = &mut *backend else { unreachable!() };
+                c.pump().await
+            }, if matches!(backend, AgentBackend::Eis(_)) => { res?; }
+            ev = timeout(rem, signals.next()) => {
+                let Ok(Some(ev)) = ev else { break };
+                if ev.header().member().map(|m| m.as_str()) == Some("SelectionOwnerChanged")
+                    && let Ok((owner, info)) = ev.body().deserialize::<(zbus::wire::OwnedObjectPath, SelectionOwnerChanged)>()
+                    && owner == path
+                    && info.session_is_owner() == Some(true)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    agent_key_combo_inner(session, backend, &[KEY_LEFTCTRL, KEY_V]).await?;
+
+    // Serve incoming SelectionTransfer requests while the target app reads the paste.
+    let mut transfer_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut served = false;
+    loop {
+        let rem = transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            res = async {
+                let AgentBackend::Eis(c) = &mut *backend else { unreachable!() };
+                c.pump().await
+            }, if matches!(backend, AgentBackend::Eis(_)) => { res?; }
+            ev = timeout(rem, signals.next()) => {
+                let Ok(Some(ev)) = ev else { break };
+                if ev.header().member().map(|m| m.as_str()) == Some("SelectionTransfer")
+                    && let Ok((owner, mime, serial)) = ev.body().deserialize::<(zbus::wire::OwnedObjectPath, String, u32)>()
+                    && owner == path
+                {
+                    let ok = if clipboard::TEXT.contains(&mime.as_str()) {
+                        if let Ok(fd) = api.selection_write(session, serial).await {
+                            matches!(timeout(clipboard::WAIT, clipboard::write(fd.into(), text.as_bytes())).await, Ok(Ok(())))
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = api.selection_write_done(session, serial, ok).await;
+                    if ok && !served {
+                        served = true;
+                        transfer_deadline = (tokio::time::Instant::now() + Duration::from_millis(40)).min(transfer_deadline);
+                    }
+                }
+            }
+        }
+    }
+
+    if enter {
+        sleep(Duration::from_millis(25)).await;
+        agent_key_combo_inner(session, backend, &[KEY_ENTER]).await?;
+    }
+    Ok(())
+}
+
+async fn send_agent_op<T>(make: impl FnOnce(tokio::sync::oneshot::Sender<Result<T>>) -> AgentOp) -> Result<T> {
+    let handle = get_or_start_agent().await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle
+        .tx
+        .send(make(tx))
+        .await
+        .map_err(|_| anyhow!("Wayland agent portal session closed"))?;
+    rx.await.context("Wayland agent portal session closed mid-request")?
+}
+
+pub(crate) async fn ensure_authorized() -> Result<()> {
+    get_or_start_agent().await.map(|_| ())
+}
+
+pub(crate) async fn agent_grab_frame() -> Result<CapturedFrame> {
+    send_agent_op(AgentOp::GrabFrame).await
+}
+
+pub(crate) async fn agent_click(x: f64, y: f64, button_code: u32, double: bool) -> Result<()> {
+    send_agent_op(|reply| AgentOp::Click { x, y, button_code, double, reply }).await
+}
+
+pub(crate) async fn agent_scroll(x: f64, y: f64, delta: i16, horizontal: bool) -> Result<()> {
+    send_agent_op(|reply| AgentOp::Scroll { x, y, delta, horizontal, reply }).await
+}
+
+pub(crate) async fn agent_key_combo(codes: Vec<u32>) -> Result<()> {
+    send_agent_op(|reply| AgentOp::KeyCombo { codes, reply }).await
+}
+
+pub(crate) async fn agent_type_ascii(text: String, enter: bool) -> Result<()> {
+    send_agent_op(|reply| AgentOp::TypeAscii { text, enter, reply }).await
+}
+
+pub(crate) async fn agent_paste_text(text: String, enter: bool) -> Result<()> {
+    send_agent_op(|reply| AgentOp::PasteText { text, enter, reply }).await
 }
 
 #[cfg(test)]

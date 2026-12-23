@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::{mpsc::Sender, oneshot};
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 use super::protocol::DATA;
 use super::protocol::{
     CHUNK, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, Fields, Frame, INPUT, INPUT_END,
@@ -170,9 +170,14 @@ pub async fn serve(
             serve_get(open, out, service, ai_admin).await?;
             Ok(ServeOutcome::default())
         }
-        #[cfg(win_mac_desktop)]
-        What::Gui => serve_gui(open, out, vdisplay).await,
-        #[cfg(not(win_mac_desktop))]
+        #[cfg(feature = "desktop")]
+        What::Gui => serve_gui(
+            open,
+            out,
+            #[cfg(win_mac_desktop)]
+            vdisplay,
+        ).await,
+        #[cfg(not(feature = "desktop"))]
         What::Gui => {
             out.send((STDERR, b"GUI requests are unavailable on this headless host\n".to_vec())).await?;
             out.send(exit_frame(1)).await?;
@@ -181,10 +186,11 @@ pub async fn serve(
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 async fn serve_gui(
     open: Open,
     out: Sender<Frame>,
+    #[cfg(win_mac_desktop)]
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 ) -> Result<ServeOutcome> {
     let req: crate::agent_gui::GuiReq = match serde_json::from_str(&open.text) {
@@ -195,7 +201,10 @@ async fn serve_gui(
             return Ok(ServeOutcome { exit_code: Some(1), timed_out: false });
         }
     };
+    #[cfg(win_mac_desktop)]
     let res = tokio::task::spawn_blocking(move || crate::agent_gui::execute(req, vdisplay)).await?;
+    #[cfg(linux_desktop)]
+    let res = crate::agent_gui::execute(req).await;
     match res {
         Ok(resp) => {
             let meta = serde_json::to_vec(&resp.json)?;

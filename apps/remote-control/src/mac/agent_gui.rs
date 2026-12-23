@@ -13,7 +13,6 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
 
 use crate::{
     inject::Injector,
@@ -50,52 +49,7 @@ unsafe extern "C" {
     fn CFArrayGetTypeID() -> usize;
 }
 
-pub use crate::term::GuiReq;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MonitorInfo {
-    pub index: u8,
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub primary: bool,
-    pub is_virtual: bool,
-    pub slot: u8,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WindowInfo {
-    pub hwnd: u64,
-    pub title: String,
-    pub app_name: String,
-    pub monitor: u8,
-    pub minimized: bool,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UiNodeInfo {
-    pub id: String,
-    pub control_type: String,
-    pub name: String,
-    pub auto_id: String,
-    pub value: String,
-    pub rect: [i32; 4],
-    pub enabled: bool,
-    pub patterns: Vec<String>,
-    pub depth: usize,
-}
-
-/// Host execution result: JSON metadata + optional image binary payload (for `Shot`).
-pub struct GuiResp {
-    pub json: serde_json::Value,
-    pub binary: Option<Vec<u8>>,
-}
+pub use crate::term::{GuiReq, GuiResp, MonitorInfo, UiNodeInfo, WindowInfo};
 
 fn require_desktop() -> Result<()> {
     let env = crate::term_proc::env_state();

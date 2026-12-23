@@ -364,7 +364,13 @@ mod tests {
             tx: tx.clone(), key: ch.key.clone(), key_wake: ch.key_wake.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
         let (frames, rx) = mpsc::channel(1);
         let mut worker = tokio::task::spawn_blocking(move || video.run(rx, settings, std::sync::mpsc::sync_channel(1).0, &AtomicBool::new(false)));
-        let access = Access { display: Display::X11, control: false, clipboard: false };
+        let access = Access {
+            display: Display::X11,
+            control: false,
+            clipboard: false,
+            #[cfg(feature = "wayland-host")]
+            portal_lease: None,
+        };
         for n in 0..3 {
             if n > 0 {
                 handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },

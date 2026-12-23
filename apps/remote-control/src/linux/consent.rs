@@ -1,6 +1,6 @@
 //! Local, one-use desktop grants. A saved device alone never grants a screen.
 use std::{
-    sync::{Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::Duration,
 };
 
@@ -26,6 +26,7 @@ pub struct Request {
 }
 
 static LOBBY: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PROMPTS: AtomicUsize = AtomicUsize::new(0);
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 type Wake = Box<dyn Fn() + Send + Sync>;
 static WAKE: Mutex<Option<Wake>> = Mutex::new(None);
@@ -51,6 +52,25 @@ pub fn take_request() -> Option<Request> {
 
 pub fn lobby_active() -> bool {
     LOBBY.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_prompt_active() -> bool {
+    ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
+}
+
+struct PromptGuard;
+
+impl PromptGuard {
+    fn enter() -> Self {
+        ACTIVE_PROMPTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        ACTIVE_PROMPTS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // The outer timeout or a disconnect drops ask() at any await. Close our own
@@ -107,6 +127,7 @@ async fn monitored(peer: &str, id: Option<EndpointId>, purpose: &str, preview: O
 }
 
 async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Option<&str>) -> Approval {
+    let _guard = PromptGuard::enter();
     if lobby_active() {
         let purpose = match preview {
             Some(text) => format!("{purpose}\n{text}"),

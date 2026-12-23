@@ -17,9 +17,9 @@ use tokio::{io::{Interest, unix::AsyncFd}, sync::mpsc::{Receiver, Sender}, time:
 
 use crate::host::{ClipboardWrite, IncomingClip, LocalClip};
 
-const TEXT: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
-const LIMIT: usize = 1024 * 1024;
-const WAIT: Duration = Duration::from_secs(3);
+pub(super) const TEXT: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
+pub(super) const LIMIT: usize = 1024 * 1024;
+pub(super) const WAIT: Duration = Duration::from_secs(3);
 
 fn pipe(fd: OwnedFd, interest: Interest) -> Result<AsyncFd<File>> {
     // Keep both directions cancellable on lock, even if the other app stalls.
@@ -32,7 +32,7 @@ fn pipe(fd: OwnedFd, interest: Interest) -> Result<AsyncFd<File>> {
     Ok(unsafe { AsyncFd::register_with_interest(File::from(fd), interest) }?)
 }
 
-async fn write(fd: OwnedFd, mut text: &[u8]) -> Result<()> {
+pub(super) async fn write(fd: OwnedFd, mut text: &[u8]) -> Result<()> {
     let file = pipe(fd, Interest::WRITABLE)?;
     while !text.is_empty() {
         let mut ready = file.writable().await?;
