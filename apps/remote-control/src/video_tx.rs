@@ -265,14 +265,14 @@ impl State {
             return;
         }
         self.last_bw_bps = target;
-        // Allow 1.25x wire headroom in ByteLedger only under NoEvidence so BBRv3 ProbeBw::Up (1.25x)
-        // is not starved at low rates; stay at 1.0x under Repair / Undersupplied.
+        // Under NoEvidence keep the probe allowance at low rates, but don't make a
+        // fast path repay a VBV overshoot at the configured encoder ceiling.
+        // Above that ceiling use measured service, not an extra probe multiplier.
         let ledger_bps = if matches!(sig, PathSignal::NoEvidence) {
-            target.saturating_mul(5) / 4
+            native_bps.max((target.saturating_mul(5) / 4).min(wire_cap))
         } else {
             target
-        }
-        .clamp(floor, wire_cap);
+        };
         self.ledger.set_path(ledger_bps, now);
     }
 
@@ -441,7 +441,18 @@ impl VideoTx {
 
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
         let window = s.grant_window(now, interval, queued);
-        if let Some(grant) = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES) {
+        let mut grant = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES);
+        // After a quiet period the first large frame can reveal capacity several
+        // RTTs before the next 100 ms control tick. Retry only a denied grant,
+        // with fresh native evidence; never ignore the ledger or the QUIC queue.
+        if grant.is_none() && matches!(s.ledger.signal(now), PathSignal::NoEvidence)
+            && let (Some(bw), _, _) = net::pacing_path(&self.conn)
+            && bw > s.last_bw_bps
+        {
+            s.on_native_bw(bw, now);
+            grant = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES);
+        }
+        if let Some(grant) = grant {
             // Gate frames against real QUIC datagram backlog BEFORE encoding:
             // skipping before encode preserves the encoder reference chain with zero keyframes,
             // and capping datagram keyframes keeps the shared QUIC send buffer from starving control Msg::Pong.
@@ -1213,5 +1224,11 @@ mod tests {
         assert_eq!(s.effective_bps(t2), 8_000_000);
         let grant_high = s.ledger.frame_grant(t2, Duration::from_secs(1), 0, 0, 1).unwrap();
         assert_eq!(grant_high.payload_bytes, 12_500_000 / 8);
+        // Measured LAN service pays off a single large P-frame without lifting encoder demand.
+        let t3 = t2 + Duration::from_secs(1);
+        s.on_native_bw(160_000_000, t3);
+        assert_eq!(s.effective_bps(t3), s.max_bps);
+        s.ledger.charge_sent(t3, 500_000);
+        assert!(s.ledger.frame_grant(t3 + Duration::from_millis(25), Duration::from_millis(16), 0, 0, 512).is_some());
     }
 }

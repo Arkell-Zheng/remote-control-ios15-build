@@ -1331,3 +1331,76 @@ fn e2e8_megaframe_overshoot_regression() {
         assert!(p2_fps.iter().sum::<u32>() >= 16, "E2E-8 mega-frame overshoot wedged video delivery: {p2_fps:?}");
     });
 }
+
+// E2E-9: a single post-idle VBV overshoot, not E2E-8's sustained overproduction.
+#[test]
+#[ignore = "hell-tier E2E-9: warm and app-limited LAN static-to-motion continuity"]
+fn e2e9_static_to_motion_burst() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        const BURST: usize = 500_000;
+        let mut results = Vec::new();
+        // Independent connections: a lightly used path must not inherit the warm path's estimate.
+        for (name, warm_bytes) in [("warm", None), ("light", Some(3_000))] {
+            let profile = ChannelProfile::new(1);
+            profile.fwd.set_fifo(200_000_000, 80);
+            let rig = FullStackRig::start(profile, 2026, 60, 20_000_000.0).await;
+            let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), Arc::new(AtomicU64::new(0)));
+            let mut phase = tokio::time::Instant::now();
+            for i in 0..180 {
+                rig.encode_and_submit_with_size(i, false, 4_000, warm_bytes);
+                pace_frame(&mut phase, i).await;
+            }
+            sleep(Duration::from_millis(80)).await;
+            assert!(rig.encode_and_submit_with_size(180, false, 4_000, Some(512))); // final static refine
+            sleep(Duration::from_secs(2)).await;
+            let (bw, _, rtt) = net::pacing_path(&rig.tx_conn);
+            let bw = bw.expect("expected a native LAN estimate after warmup");
+            assert!(if warm_bytes.is_some() { bw < 20_000_000 } else { bw > 25_000_000 },
+                "E2E-9 {name}: required pre-burst bandwidth regime was not established: {bw} bps");
+            let _ = rig.video_tx.take_stats();
+            let start = Instant::now();
+            let mut phase = tokio::time::Instant::from_std(start);
+            let mut skipped = 0u32;
+            let mut path = Vec::new();
+            for i in 0..60 {
+                if !rig.encode_and_submit_with_size(181 + i, false, 4_000, (i == 0).then_some(BURST)) {
+                    skipped += 1;
+                }
+                if i < 7 {
+                    let (cwnd, bw, _, _) = net::path_congestion(&rig.tx_conn).unwrap();
+                    path.push((start.elapsed().as_millis(), cwnd / 1000, bw.unwrap_or(0) / 1_000_000,
+                        (net::SEND_BUFFER - rig.tx_conn.datagram_send_buffer_space()) / 1000));
+                }
+                pace_frame(&mut phase, i).await;
+            }
+            let stats = rig.video_tx.take_stats();
+            rig.shutdown().await;
+            let decoded = dec.await.unwrap();
+            let half = start + Duration::from_millis(500);
+            let mut last = start;
+            let mut max_gap = Duration::ZERO;
+            let first_second: Vec<_> = decoded.iter()
+                .filter(|(at, _, _)| *at >= start && *at < start + Duration::from_secs(1)).collect();
+            for &&(at, _, _) in &first_second {
+                if at >= half { break; }
+                max_gap = max_gap.max(at - last);
+                last = at;
+            }
+            max_gap = max_gap.max(half - last); // include startup and the empty tail of the window
+            let fps = first_second.len();
+            let burst_ms = first_second.first().map(|f| (f.0 - start).as_secs_f64() * 1000.0);
+            let burst_first = first_second.first().is_some_and(|&&(_, key, len)| !key && len == BURST);
+            eprintln!("[E2E-9 {name}] native_pre={bw:?}bps rtt={rtt:.1}ms first_ms={burst_ms:.1?} max_gap_ms={:.1} skipped={skipped}/60 first_second={fps} burst_P_first={burst_first} (ms,cwnd_KB,bw_Mbps,q_KB)={path:?}", max_gap.as_secs_f64() * 1000.0);
+            assert_eq!(stats.skipped_pm, (1000 * skipped / 60) as u16, "unaccounted submit rejection");
+            results.push((name, max_gap, fps, burst_first));
+        }
+        for (name, gap, fps, burst_first) in results {
+            assert!(burst_first, "E2E-9 {name}: first delivered frame was not the 500 KB P-frame");
+            assert!(gap <= Duration::from_millis(50), "E2E-9 {name}: max gap {gap:?} > three 60 Hz frame periods");
+            assert!(fps >= 57, "E2E-9 {name}: {fps}/60 decoded in first second, need 57");
+        }
+    });
+}
