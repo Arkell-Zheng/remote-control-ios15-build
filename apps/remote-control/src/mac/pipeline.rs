@@ -137,22 +137,24 @@ pub(crate) struct StreamingBoost {
 impl StreamingBoost {
     pub(crate) fn enter() -> Self {
         use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
-        let opts = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical | NSActivityOptions::IdleDisplaySleepDisabled;
-        let reason = NSString::from_str("remote control session");
-        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(opts, &reason);
-        let token: objc2::rc::Retained<objc2::runtime::NSObject> = unsafe { objc2::rc::Retained::cast_unchecked(token) };
-        StreamingBoost { _activity: Some(token) }
+        objc2::rc::autoreleasepool(|_| {
+            let opts = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical | NSActivityOptions::IdleDisplaySleepDisabled;
+            let reason = NSString::from_str("remote control session");
+            let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(opts, &reason);
+            let token: objc2::rc::Retained<objc2::runtime::NSObject> = unsafe { objc2::rc::Retained::cast_unchecked(token) };
+            StreamingBoost { _activity: Some(token) }
+        })
     }
 }
 
 impl Drop for StreamingBoost {
     fn drop(&mut self) {
         if let Some(t) = self._activity.take() {
-            unsafe {
+            objc2::rc::autoreleasepool(|_| unsafe {
                 let t: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>> =
                     objc2::rc::Retained::cast_unchecked(t);
                 objc2_foundation::NSProcessInfo::processInfo().endActivity(&t);
-            }
+            });
         }
     }
 }

@@ -267,12 +267,13 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
         "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
         cmd.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    std::process::Command::new("/usr/bin/osascript")
+    let mut child = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    std::thread::spawn(move || { let _ = child.wait(); });
     Ok(())
 }
 
@@ -293,15 +294,15 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
         ("xterm", &["-e"]),
     ];
     for &(term, flag) in candidates {
-        if std::process::Command::new(term)
+        if let Ok(mut child) = std::process::Command::new(term)
             .args(flag)
             .args([&exe_str, "shell", &id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
         {
+            std::thread::spawn(move || { let _ = child.wait(); });
             return Ok(());
         }
     }

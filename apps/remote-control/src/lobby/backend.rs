@@ -2865,11 +2865,14 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     }
     #[cfg(target_os = "macos")]
     {
+        use objc2::{runtime::NSObjectProtocol, sel};
         let pid = child.id() as i32;
         dispatch2::DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = objc2::MainThreadMarker::new() {
                 let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-                if let Some(target) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+                if app.respondsToSelector(sel!(yieldActivationToApplication:))
+                    && let Some(target) = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                {
                     app.yieldActivationToApplication(&target);
                 }
             }

@@ -205,6 +205,11 @@ pub(crate) fn is_running_instance_locked() -> bool {
         .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn open_running_window() -> bool {
+    tray::open_running(&net::default_key_path())
+}
+
 #[cfg(unix)]
 #[test]
 fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {

@@ -663,58 +663,60 @@ impl Capture {
 
     fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>,
         pipe: Option<&PipeShared>) -> Result<Capture> {
-        // Read before the window list: a cover change after it is caught below.
-        let cover_gen = crate::privacy::cover_gen();
-        let content = shareable_content(pipe)?;
-        let (filter, display) = match target {
-            Target::Display(id) => (display_filter(&content, id)?, Some(id)),
-            Target::Window(id) => {
-                let filter = unsafe {
-                    let windows = content.windows();
-                    let w: Retained<SCWindow> = windows
-                        .iter()
-                        .find(|w| w.windowID() == id)
-                        .ok_or_else(|| anyhow!("window {id} cannot be captured"))?;
-                    SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &w)
-                };
-                (filter, None)
-            }
-        };
-        let shared = Arc::new(Shared::default());
-        shared.expect_frames(c);
-        let has_sound = sound.is_some();
-        *shared.sound.lock().unwrap() = sound;
-        let output = Output::new(shared.clone());
-        let cfg = stream_config(c, has_sound);
-        let delegate = ProtocolObject::<dyn SCStreamDelegate>::from_ref(&*output);
-        let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, Some(delegate)) };
-        let queue = DispatchQueue::new("remote-control.capture", None);
-        let out = ProtocolObject::<dyn SCStreamOutput>::from_ref(&*output);
-        unsafe {
-            // A stream with only sound still needs its screen output added,
-            // or ScreenCaptureKit logs an error for every dropped frame.
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Screen, Some(&queue))
-                .map_err(|e| Failure::from_error("add screen output", &e))?;
-            if has_sound {
+        objc2::rc::autoreleasepool(|_| {
+            // Read before the window list: a cover change after it is caught below.
+            let cover_gen = crate::privacy::cover_gen();
+            let content = shareable_content(pipe)?;
+            let (filter, display) = match target {
+                Target::Display(id) => (display_filter(&content, id)?, Some(id)),
+                Target::Window(id) => {
+                    let filter = unsafe {
+                        let windows = content.windows();
+                        let w: Retained<SCWindow> = windows
+                            .iter()
+                            .find(|w| w.windowID() == id)
+                            .ok_or_else(|| anyhow!("window {id} cannot be captured"))?;
+                        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &w)
+                    };
+                    (filter, None)
+                }
+            };
+            let shared = Arc::new(Shared::default());
+            shared.expect_frames(c);
+            let has_sound = sound.is_some();
+            *shared.sound.lock().unwrap() = sound;
+            let output = Output::new(shared.clone());
+            let cfg = stream_config(c, has_sound);
+            let delegate = ProtocolObject::<dyn SCStreamDelegate>::from_ref(&*output);
+            let stream = unsafe { SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &cfg, Some(delegate)) };
+            let queue = DispatchQueue::new("remote-control.capture", None);
+            let out = ProtocolObject::<dyn SCStreamOutput>::from_ref(&*output);
+            unsafe {
+                // A stream with only sound still needs its screen output added,
+                // or ScreenCaptureKit logs an error for every dropped frame.
                 stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Audio, Some(&queue))
-                    .map_err(|e| Failure::from_error("add sound output", &e))?;
+                    .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Screen, Some(&queue))
+                    .map_err(|e| Failure::from_error("add screen output", &e))?;
+                if has_sound {
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(out, SCStreamOutputType::Audio, Some(&queue))
+                        .map_err(|e| Failure::from_error("add sound output", &e))?;
+                }
             }
-        }
-        if let Err(e) = wait_done("start", pipe, |b| unsafe { stream.startCaptureWithCompletionHandler(Some(b)) }) {
-            shared.stop();
-            // Even a late successful start must not leave an orphan capture.
-            unsafe { stream.stopCaptureWithCompletionHandler(None) };
-            return Err(e);
-        }
-        let mut capture = Capture {
-            stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video, display, cover_gen,
-        };
-        // The capture loop compares cover generations only from its own
-        // start on: one that changed while this stream started is caught here.
-        capture.refresh_cover(pipe)?;
-        Ok(capture)
+            if let Err(e) = wait_done("start", pipe, |b| unsafe { stream.startCaptureWithCompletionHandler(Some(b)) }) {
+                shared.stop();
+                // Even a late successful start must not leave an orphan capture.
+                unsafe { stream.stopCaptureWithCompletionHandler(None) };
+                return Err(e);
+            }
+            let mut capture = Capture {
+                stream, output, _queue: queue, shared, config: c, last: None, sound: has_sound, video, display, cover_gen,
+            };
+            // The capture loop compares cover generations only from its own
+            // start on: one that changed while this stream started is caught here.
+            capture.refresh_cover(pipe)?;
+            Ok(capture)
+        })
     }
 
     /// Leaves out the privacy cover's windows as they are now when they
@@ -728,9 +730,11 @@ impl Capture {
             if generation == self.cover_gen {
                 break;
             }
-            let content = shareable_content(pipe)?;
-            let filter = display_filter(&content, id)?;
-            wait_done("filter", pipe, |b| unsafe { self.stream.updateContentFilter_completionHandler(&filter, Some(b)) })?;
+            objc2::rc::autoreleasepool(|_| {
+                let content = shareable_content(pipe)?;
+                let filter = display_filter(&content, id)?;
+                wait_done("filter", pipe, |b| unsafe { self.stream.updateContentFilter_completionHandler(&filter, Some(b)) })
+            })?;
             self.cover_gen = generation;
             replaced = true;
         }
@@ -769,15 +773,17 @@ impl Capture {
         if c == self.config {
             return Ok(refiltered);
         }
-        let cfg = stream_config(c, self.sound);
-        let spec_changed = c.spec() != self.config.spec();
-        if spec_changed {
-            self.last = None;
-            self.shared.expect_frames(c);
-        }
-        wait_done("update", Some(pipe), |b| unsafe { self.stream.updateConfiguration_completionHandler(&cfg, Some(b)) })?;
-        self.config = c;
-        Ok(refiltered || spec_changed)
+        objc2::rc::autoreleasepool(|_| {
+            let cfg = stream_config(c, self.sound);
+            let spec_changed = c.spec() != self.config.spec();
+            if spec_changed {
+                self.last = None;
+                self.shared.expect_frames(c);
+            }
+            wait_done("update", Some(pipe), |b| unsafe { self.stream.updateConfiguration_completionHandler(&cfg, Some(b)) })?;
+            self.config = c;
+            Ok(refiltered || spec_changed)
+        })
     }
 
     /// Waits up to `wait` for a new picture; `Ok(true)` when there is one
@@ -841,7 +847,7 @@ impl Drop for Capture {
         let _ = &self.output;
         // Stop immediately. Never append another five seconds to a terminal
         // failure or a recovery deadline while tearing down the old stream.
-        unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
+        objc2::rc::autoreleasepool(|_| unsafe { self.stream.stopCaptureWithCompletionHandler(None) });
         let _ = self.video;
     }
 }

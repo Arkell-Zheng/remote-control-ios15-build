@@ -722,14 +722,75 @@ pub fn ask_host_permissions() {
     );
 }
 
-/// Runs `f` on a thread of its own while the main thread runs its run loop
-/// (what AppKit asks of this process arrives there: the pasteboard's
-/// requests for data given lazily), and gives back what `f` returns.
+/// Runs `f` on a thread of its own while the main thread runs its event loop
+/// (so AppKit views like `ctlbar` and pasteboard lazy providers receive events),
+/// and gives back what `f` returns.
 pub fn with_main_run_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        use objc2::rc::autoreleasepool;
+        use objc2_app_kit::{
+            NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+        };
+        use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint};
+
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        app.finishLaunching();
+
+        struct WakeAppOnExit(Arc<AtomicBool>);
+        impl Drop for WakeAppOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                dispatch2::DispatchQueue::main().exec_async(|| {
+                    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+                    let app = NSApplication::sharedApplication(mtm);
+                    if let Some(ev) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                        NSEventType::ApplicationDefined,
+                        NSPoint::new(0.0, 0.0),
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        0,
+                        None,
+                        0,
+                        0,
+                        0,
+                    ) {
+                        app.postEvent_atStart(&ev, true);
+                    }
+                });
+            }
+        }
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let wake = WakeAppOnExit(finished.clone());
+        let node = std::thread::Builder::new()
+            .name("node".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let _wake_on_return_or_panic = wake;
+                f()
+            })
+            .expect("starting the node thread");
+
+        let mode = unsafe { NSDefaultRunLoopMode };
+        while !finished.load(Ordering::Acquire) {
+            autoreleasepool(|_| {
+                let until = NSDate::distantFuture();
+                if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true)
+                    && !finished.load(Ordering::Acquire)
+                {
+                    app.sendEvent(&ev);
+                }
+            });
+        }
+        return node.join().unwrap_or_else(|_| panic!("the node thread ended without an answer"));
+    }
+
     use objc2_core_foundation::{
         kCFRunLoopDefaultMode, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext,
     };
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
     struct WakeOnExit {
         finished: Arc<AtomicBool>,

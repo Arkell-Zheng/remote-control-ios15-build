@@ -1548,16 +1548,111 @@ fn find_extracted_app(staging_dir: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacSigningIdentity {
+    AdHoc,
+    Team(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_codesign_identity(stderr: &str) -> Option<MacSigningIdentity> {
+    let mut adhoc = false;
+    for line in stderr.lines().map(str::trim) {
+        if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let team = team.trim();
+            if !team.is_empty() && team != "not set" {
+                return Some(MacSigningIdentity::Team(team.to_string()));
+            }
+        } else if line == "Signature=adhoc" {
+            adhoc = true;
+        }
+    }
+    adhoc.then_some(MacSigningIdentity::AdHoc)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_signing_continuity(current: Option<&MacSigningIdentity>, candidate: Option<&MacSigningIdentity>) -> Result<()> {
+    if let Some(MacSigningIdentity::Team(cur_team)) = current {
+        match candidate {
+            Some(MacSigningIdentity::Team(new_team)) if new_team == cur_team => {}
+            Some(MacSigningIdentity::Team(new_team)) => {
+                bail!("update bundle TeamIdentifier mismatch: current {cur_team}, candidate {new_team}");
+            }
+            _ => {
+                bail!("refusing to replace signed bundle (TeamIdentifier={cur_team}) with ad-hoc/unsigned update");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn read_bundle_signing_identity(app_bundle: &Path) -> Option<MacSigningIdentity> {
+    let out = Command::new("/usr/bin/codesign").args(["-dv"]).arg(app_bundle).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_codesign_identity(&String::from_utf8_lossy(&out.stderr))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_bundle_signature(current_app: &Path, new_app: &Path) -> Result<()> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(new_app)
+        .output()
+        .context("run /usr/bin/codesign --verify")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("staged app failed codesign verification ({}): {}", out.status, stderr.trim());
+    }
+    let current_id = read_bundle_signing_identity(current_app);
+    let candidate_id = read_bundle_signing_identity(new_app);
+    verify_signing_continuity(current_id.as_ref(), candidate_id.as_ref())
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_macos_lobby_lock(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if crate::lobby::is_running_instance_locked() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    crate::lobby::is_running_instance_locked()
+}
+
 #[cfg(target_os = "macos")]
 fn launch_macos_app(app_bundle: &Path, open_lobby: bool) -> Result<()> {
-    let mut cmd = Command::new("/usr/bin/open");
-    cmd.arg("-n").arg(app_bundle);
-    if !open_lobby {
-        cmd.args(["--args", "lobby", "--hidden"]);
+    let exe = app_bundle.join("Contents/MacOS/remote-control");
+    let kickstarted = match crate::install::kickstart_if_managed(&exe) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log!("update: launchctl kickstart failed, falling back to open: {e:#}");
+            false
+        }
+    };
+    if !kickstarted {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg("-n").arg(app_bundle);
+        if !open_lobby {
+            cmd.args(["--args", "lobby", "--hidden"]);
+        }
+        let status = cmd.status().with_context(|| format!("launch {}", app_bundle.display()))?;
+        if !status.success() {
+            bail!("/usr/bin/open exited with {status}");
+        }
     }
-    let status = cmd.status().with_context(|| format!("launch {}", app_bundle.display()))?;
-    if !status.success() {
-        bail!("/usr/bin/open exited with {status}");
+    if !wait_for_macos_lobby_lock(Duration::from_secs(8)) {
+        bail!("updated app did not acquire lobby.lock within 8s");
+    }
+    if kickstarted && open_lobby {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !crate::lobby::open_running_window() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     Ok(())
 }
@@ -1640,6 +1735,7 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         if !new_exe.is_file() {
             bail!("extracted app missing {}", new_exe.display());
         }
+        verify_macos_bundle_signature(&app_bundle, &new_app)?;
         verify_binary_runnable(&new_exe, args.expected_version.as_deref())?;
         atomic_swap_paths(&new_app, &app_bundle)
             .with_context(|| format!("atomic swap {} <-> {}", new_app.display(), app_bundle.display()))?;
@@ -1657,8 +1753,6 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         }
     };
 
-    write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "ok", "")?;
-
     if launch_after
         && let Err(e) = launch_macos_app(&app_bundle, args.open_lobby)
     {
@@ -1673,6 +1767,7 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         return Err(e);
     }
 
+    write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "ok", "")?;
     drop(staging_guard);
     if is_disposable_staged_package(&staged) {
         let _ = std::fs::remove_file(&staged);
@@ -2300,6 +2395,30 @@ mod tests {
             "/private/var/folders/xx/yy/T/AppTranslocation/ABCD/d/Remote Control.app/Contents/MacOS/remote-control"
         )));
         assert!(!is_translocated(Path::new("/Applications/Remote Control.app/Contents/MacOS/remote-control")));
+    }
+
+    #[test]
+    fn mac_codesign_identity_and_continuity() {
+        let dev_id = "Executable=/Applications/Remote Control.app/Contents/MacOS/remote-control\n\
+                      Identifier=com.remote-control\n\
+                      TeamIdentifier=ABC1234567\n";
+        let other_id = "TeamIdentifier=XYZ9876543\n";
+        let adhoc = "Signature=adhoc\nTeamIdentifier=not set\n";
+
+        assert_eq!(parse_codesign_identity(dev_id), Some(MacSigningIdentity::Team("ABC1234567".into())));
+        assert_eq!(parse_codesign_identity(adhoc), Some(MacSigningIdentity::AdHoc));
+        assert_eq!(parse_codesign_identity("TeamIdentifier=not set\n"), None);
+
+        let cur = parse_codesign_identity(dev_id);
+        let same = parse_codesign_identity(dev_id);
+        let other = parse_codesign_identity(other_id);
+        let ah = parse_codesign_identity(adhoc);
+        assert!(verify_signing_continuity(cur.as_ref(), same.as_ref()).is_ok());
+        assert!(verify_signing_continuity(cur.as_ref(), other.as_ref()).is_err());
+        assert!(verify_signing_continuity(cur.as_ref(), ah.as_ref()).is_err());
+        assert!(verify_signing_continuity(cur.as_ref(), None).is_err());
+        assert!(verify_signing_continuity(ah.as_ref(), ah.as_ref()).is_ok());
+        assert!(verify_signing_continuity(ah.as_ref(), same.as_ref()).is_ok());
     }
 
     #[cfg(target_os = "macos")]

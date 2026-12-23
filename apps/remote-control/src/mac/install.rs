@@ -253,6 +253,23 @@ fn reconcile(exe: &Path, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Starts the LaunchAgent under launchd supervision when it is loaded for `exe`,
+/// keeping `KeepAlive` active across in-place updates.
+pub(crate) fn kickstart_if_managed(exe: &Path) -> Result<bool> {
+    use std::ffi::OsStr;
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let target = format!("{domain}/{AGENT_LABEL}");
+    let Some(printed) = launchctl(&[OsStr::new("print"), target.as_ref()], true)? else {
+        return Ok(false);
+    };
+    let job = parse_print(std::str::from_utf8(&printed).context("launchctl print is not UTF-8")?)?;
+    if !job.program.as_deref().is_some_and(|p| same_file(p, exe)) {
+        return Ok(false);
+    }
+    launchctl(&[OsStr::new("kickstart"), target.as_ref()], false)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod install_tests {
     use super::*;

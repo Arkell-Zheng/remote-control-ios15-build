@@ -16,7 +16,7 @@ use egui_wgpu::wgpu;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, Sel},
+    runtime::{AnyObject, NSObject, NSObjectProtocol, Sel},
     sel,
 };
 use objc2_app_kit::{
@@ -842,7 +842,13 @@ impl<A: LobbyApp> ActiveHost<A> {
 /// Brings this app to the front (a menu bar item click does not).
 fn activate_app() {
     if let Some(mtm) = MainThreadMarker::new() {
-        NSApplication::sharedApplication(mtm).activate();
+        let app = NSApplication::sharedApplication(mtm);
+        if app.respondsToSelector(sel!(activate)) {
+            app.activate();
+        } else {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
     }
 }
 

@@ -24,7 +24,7 @@ use session_menu::{Action, Row, SliderKind};
 
 use anyhow::{Result, bail};
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
@@ -1476,7 +1476,7 @@ fn update_privacy_rows(menu: &NSMenu) {
         } else {
             tr("物理熄屏", "Physical screen off")
         };
-        header.setSubtitle(Some(&NSString::from_str(sub)));
+        set_subtitle(&header, Some(sub));
         header.setHidden(!mode.visible);
     }
     if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
@@ -1534,7 +1534,7 @@ fn add_rows(mtm: MainThreadMarker, dst: &NSMenu, target: &Target, rows: Vec<Row>
     for row in rows {
         match row {
             Row::Section(title) => {
-                dst.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(&title), mtm));
+                dst.addItem(&section_header(mtm, &title));
             }
             Row::Separator => {
                 dst.addItem(&NSMenuItem::separatorItem(mtm));
@@ -1549,7 +1549,7 @@ fn add_rows(mtm: MainThreadMarker, dst: &NSMenu, target: &Target, rows: Vec<Row>
                 let command: Retained<Command> = unsafe { msg_send![super(this), init] };
                 let it = item(mtm, &title, Some(sel!(applySessionChoice:)), "", Some(target));
                 if let Some(sub) = subtitle {
-                    it.setSubtitle(Some(&NSString::from_str(&sub)));
+                    set_subtitle(&it, Some(&sub));
                 }
                 if let Some(img) = icon.and_then(menu_symbol) {
                     it.setImage(Some(&img));
@@ -1572,7 +1572,7 @@ fn add_rows(mtm: MainThreadMarker, dst: &NSMenu, target: &Target, rows: Vec<Row>
                 add_rows(mtm, &submenu, target, children);
                 let it = item(mtm, &title, None, "", None);
                 if let Some(sub) = subtitle {
-                    it.setSubtitle(Some(&NSString::from_str(&sub)));
+                    set_subtitle(&it, Some(&sub));
                 }
                 if let Some(img) = icon.and_then(menu_symbol) {
                     it.setImage(Some(&img));
@@ -2263,7 +2263,7 @@ define_class!(
             if action == Some(sel!(togglePrivacy:)) {
                 let status = privacy_status();
                 item.setTitle(&NSString::from_str(status.title));
-                item.setSubtitle((!status.note.is_empty()).then(|| NSString::from_str(status.note)).as_deref());
+                set_subtitle(item, (!status.note.is_empty()).then_some(status.note));
                 item.setState(on(window::privacy_screen()));
                 item.setTag(if window::privacy_screen() { PRIVACY_TURN_OFF } else { PRIVACY_TURN_ON });
                 status.enabled
@@ -2698,6 +2698,23 @@ fn item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str, targ
     it
 }
 
+fn section_header(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
+    let supported: bool = unsafe { msg_send![NSMenuItem::class(), respondsToSelector: sel!(sectionHeaderWithTitle:)] };
+    if supported {
+        NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(title), mtm)
+    } else {
+        let header = item(mtm, title, None, "", None);
+        header.setEnabled(false);
+        header
+    }
+}
+
+fn set_subtitle(item: &NSMenuItem, subtitle: Option<&str>) {
+    if item.respondsToSelector(sel!(setSubtitle:)) {
+        item.setSubtitle(subtitle.map(NSString::from_str).as_deref());
+    }
+}
+
 fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
@@ -2838,13 +2855,13 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     set_menu_icon(&terminal, "terminal");
     session.addItem(&terminal);
     session.addItem(&NSMenuItem::separatorItem(mtm));
-    session.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(tr("隐私与安全", "Privacy")), mtm));
+    session.addItem(&section_header(mtm, tr("隐私与安全", "Privacy")));
     // The privacy screen, in the menubar's and the toolbar's session menu alike.
     let privacy = item(mtm, tr("隐私屏", "Privacy Screen"), Some(sel!(togglePrivacy:)), "", Some(target));
     set_menu_icon(&privacy, "eye.slash");
     let status = privacy_status();
     if !status.note.is_empty() {
-        privacy.setSubtitle(Some(&NSString::from_str(status.note)));
+        set_subtitle(&privacy, Some(status.note));
     }
     session.addItem(&privacy);
     let install = item(mtm, "", Some(sel!(installDriver:)), "", Some(target));
@@ -2877,7 +2894,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     );
-    mode_overlay.setSubtitle(Some(&NSString::from_str(tr("兼容性强", "Best compatibility"))));
+    set_subtitle(&mode_overlay, Some(tr("兼容性强", "Best compatibility")));
     set_menu_icon(&mode_overlay, "rectangle.inset.filled");
     mode_overlay.setTag(PRIVACY_MODE_OVERLAY_TAG);
     mode_menu.addItem(&mode_overlay);
@@ -2906,7 +2923,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     );
-    cmd.setSubtitle(Some(&NSString::from_str(tr("控制非 Mac 设备时", "On a non-Mac host"))));
+    set_subtitle(&cmd, Some(tr("控制非 Mac 设备时", "On a non-Mac host")));
     set_menu_icon(&cmd, "keyboard");
     session.addItem(&cmd);
     if window::input() {
@@ -2917,7 +2934,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
             "",
             Some(target),
         );
-        invert.setSubtitle(Some(&NSString::from_str(tr("上下和左右", "Vertical & horizontal"))));
+        set_subtitle(&invert, Some(tr("上下和左右", "Vertical & horizontal")));
         set_menu_icon(&invert, "arrow.up.arrow.down");
         session.addItem(&invert);
         session.addItem(&NSMenuItem::separatorItem(mtm));
