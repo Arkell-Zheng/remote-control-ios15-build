@@ -327,6 +327,70 @@ fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
     }
 }
 
+pub(crate) fn is_valid_peer_url(peer: &str) -> bool {
+    if peer.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = peer.split_once("://") else {
+        return false;
+    };
+    let allow_path = match scheme {
+        "tcp" | "udp" | "wg" | "quic" => false,
+        "ws" | "wss" => true,
+        _ => return false,
+    };
+    if rest.contains(['?', '#', '@']) {
+        return false;
+    }
+    let authority = if allow_path {
+        rest.split_once('/').map_or(rest, |(auth, _)| auth)
+    } else {
+        if rest.contains('/') {
+            return false;
+        }
+        rest
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|p| p != 0)
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        !inner.is_empty() && !inner.contains(['[', ']'])
+    } else {
+        !host.contains([':', '[', ']'])
+    }
+}
+
+pub(crate) fn parse_custom_peers(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；')) {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let normalized = match tok.split_once("://") {
+            Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+            None => tok.to_owned(),
+        };
+        if !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+pub(crate) fn first_invalid_peer<'a>(peers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    peers.into_iter().find(|p| !is_valid_peer_url(p))
+}
+
 pub(crate) const PUBLIC_PEERS: &[(&str, &str, &str)] = &[
     ("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
     ("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
@@ -389,27 +453,16 @@ impl Room {
             "请填写房间名和密码"
         );
         ensure!(
-            !self.peers.is_empty()
-                && self
-                    .peers
-                    .iter()
-                    .all(|p| reqwest::Url::parse(p).is_ok_and(|u| matches!(
-                        u.scheme(),
-                        "tcp" | "udp"
-                    ) && u.host().is_some()
-                        && u.port().is_some()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.query().is_none()
-                        && u.fragment().is_none())),
-            "节点须为 tcp:// 或 udp:// 地址并带端口"
+            !self.peers.is_empty() && self.peers.iter().all(|p| is_valid_peer_url(p)),
+            "节点须为 tcp/udp/ws/wss/wg/quic 地址并带端口"
         );
         Ok(())
     }
     pub fn code(&self) -> Result<String> {
         self.validate()?;
-        let bytes =
-            serde_json::to_vec(&json!({"n":self.room_name,"s":self.room_secret,"p":self.peers}))?;
+        let bytes = serde_json::to_vec(
+            &json!({"n":self.room_name.trim(),"s":self.room_secret,"p":self.peers}),
+        )?;
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut s = String::from("rcet1:");
         for c in bytes.chunks(3) {
@@ -1014,6 +1067,7 @@ impl Plugin {
     }
     pub fn configure(self: &Arc<Self>, mut room: Room) -> Result<()> {
         let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
+        room.room_name = room.room_name.trim().to_owned();
         if room.peers.is_empty() {
             room.peers = Room::default().peers;
         }
@@ -1260,6 +1314,82 @@ mod tests {
             let msg = room.code().unwrap_err().to_string();
             assert!(!msg.contains("private") && !msg.contains("pwd"));
         }
+    }
+    #[test]
+    fn easytier_peer_validation_supports_six_schemes_and_rejects_malformed() {
+        for ok in [
+            "tcp://node.example:11010",
+            "udp://node.example:11010",
+            "ws://node.example:11011",
+            "ws://node.example:80/ws",
+            "wss://node.example:443/easytier/ws",
+            "wg://node.example:11011",
+            "quic://node.example:11012",
+            "tcp://[::1]:11010",
+            "wss://[2001:db8::1]:11012/path",
+        ] {
+            assert!(is_valid_peer_url(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "node.example:11010",
+            "http://node.example:80",
+            "TCP://node.example:11010",
+            "tcp://node.example:0",
+            "tcp://node.example:65536",
+            "tcp://node.example:+11010",
+            "tcp://node.example",
+            "tcp://:11010",
+            "tcp://node.example:11010/path",
+            "udp://node.example:11010/path",
+            "wg://node.example:11011/path",
+            "quic://node.example:11012/path",
+            "ws://node.example:11011/ws?token=1",
+            "wss://node.example:11012/ws#frag",
+            "ws://user@node.example:11011/ws",
+            "tcp://node.example:11010 extra",
+            "tcp://[::1]",
+            "tcp://[]:11010",
+        ] {
+            assert!(!is_valid_peer_url(bad), "expected invalid: {bad}");
+        }
+    }
+    #[test]
+    fn easytier_parse_custom_peers_splits_normalizes_and_deduplicates() {
+        let parsed = parse_custom_peers(
+            "  TCP://a.example:11010, udp://b.example:11010，ws://c.example:11011/ws;wss://d.example:443/et；wg://e.example:11011\nquic://f.example:11012\ttcp://a.example:11010  ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "tcp://a.example:11010",
+                "udp://b.example:11010",
+                "ws://c.example:11011/ws",
+                "wss://d.example:443/et",
+                "wg://e.example:11011",
+                "quic://f.example:11012",
+            ]
+        );
+        assert_eq!(first_invalid_peer(parsed.iter().map(String::as_str)), None);
+        let mixed = parse_custom_peers("tcp://ok:11010, bad://nope:11010, quic://ok2:11012");
+        assert_eq!(
+            first_invalid_peer(mixed.iter().map(String::as_str)),
+            Some("bad://nope:11010")
+        );
+    }
+    #[test]
+    fn easytier_room_code_trims_room_name() {
+        let room = Room {
+            enabled: true,
+            room_name: "  n  ".into(),
+            room_secret: "s".into(),
+            peers: vec!["wss://localhost:443/ws".into()],
+        };
+        let trimmed = Room {
+            room_name: "n".into(),
+            ..room.clone()
+        };
+        assert_eq!(room.code().unwrap(), trimmed.code().unwrap());
     }
     #[tokio::test]
     async fn easytier_missing_binary_does_not_publish_forward_on_start_or_renew() {

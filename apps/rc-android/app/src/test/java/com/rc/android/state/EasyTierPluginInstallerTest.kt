@@ -48,4 +48,63 @@ class EasyTierPluginInstallerTest {
             ),
         )
     }
+
+    @Test fun peerValidationSupportsSixSchemesAndRejectsMalformed() {
+        for (ok in listOf(
+            "tcp://node.example:11010",
+            "udp://node.example:11010",
+            "ws://node.example:11011",
+            "ws://node.example:80/ws",
+            "wss://node.example:443/easytier/ws",
+            "wg://node.example:11011",
+            "quic://node.example:11012",
+            "tcp://[::1]:11010",
+            "wss://[2001:db8::1]:443/ws",
+        )) {
+            assertTrue("expected valid: $ok", isValidEasyTierPeerUrl(ok))
+        }
+        for (bad in listOf(
+            "",
+            "node.example:11010",
+            "http://node.example:80",
+            "TCP://node.example:11010",
+            "tcp://node.example:0",
+            "tcp://node.example:65536",
+            "tcp://node.example:+11010",
+            "tcp://node.example",
+            "tcp://:11010",
+            "tcp://node.example:11010/path",
+            "udp://node.example:11010/path",
+            "wg://node.example:11011/path",
+            "quic://node.example:11012/path",
+            "ws://node.example:11011/ws?token=1",
+            "wss://node.example:11012/ws#frag",
+            "ws://user@node.example:11011/ws",
+            "tcp://node.example:11010 extra",
+            "tcp://[::1]",
+            "tcp://[]:11010",
+        )) {
+            assertFalse("expected invalid: $bad", isValidEasyTierPeerUrl(bad))
+        }
+    }
+
+    @Test fun parseCustomPeersSplitsNormalizesDeduplicatesAndFindsFirstInvalid() {
+        val parsed = parseCustomEasyTierPeers(
+            "  TCP://a.example:11010, udp://b.example:11010，ws://c.example:11011/ws;wss://d.example:443/et；wg://e.example:11011\nquic://f.example:11012\ttcp://a.example:11010  ",
+        )
+        assertEquals(
+            listOf(
+                "tcp://a.example:11010",
+                "udp://b.example:11010",
+                "ws://c.example:11011/ws",
+                "wss://d.example:443/et",
+                "wg://e.example:11011",
+                "quic://f.example:11012",
+            ),
+            parsed,
+        )
+        assertNull(firstInvalidEasyTierPeer(parsed))
+        val mixed = parseCustomEasyTierPeers("tcp://ok:11010, bad://nope:11010, quic://ok2:11012")
+        assertEquals("bad://nope:11010", firstInvalidEasyTierPeer(mixed))
+    }
 }
