@@ -175,6 +175,7 @@ pub async fn run(
     let mut prev_key_requests = 0u64;
     let mut prev_lost = 0u64;
     let mut prev_resends = (0u64, 0u64);
+    let mut prev_rx_bytes = 0u64;
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
@@ -256,7 +257,8 @@ pub async fn run(
                 rx.set_linger(rx.ro.frame_linger());
                 rx.expire(now);
                 let r = rx.asm.take_report();
-                if r.shards_expected > 0 {
+                if r.shards_expected > 0 || r.rx_bytes > prev_rx_bytes {
+                    prev_rx_bytes = r.rx_bytes;
                     let _ = conn.send_datagram(r.encode().into());
                 }
                 sample(Sample::Report {

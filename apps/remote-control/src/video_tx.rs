@@ -224,6 +224,7 @@ struct State {
     frame: u32,
     sent_shard_bytes: u64,
     offered_frames: u64,
+    media_skips: u64,
     sec: Second,
     /// Layer 2 recovery state: latest requested epoch, whether a `STREAM_KEYFRAME` send is
     /// still pending for it, and abort handle for cancelling a stale send task.
@@ -331,6 +332,7 @@ impl VideoTx {
                 frame: 0,
                 sent_shard_bytes: 0,
                 offered_frames: 0,
+                media_skips: 0,
                 sec: Second::default(),
                 recovery_epoch: 0,
                 recovery_pending: false,
@@ -421,6 +423,11 @@ impl VideoTx {
         self.st.lock().unwrap().effective_bps(Instant::now()) as f64
     }
 
+    #[cfg(test)]
+    pub(crate) fn path_signal(&self) -> PathSignal {
+        self.st.lock().unwrap().ledger.signal(Instant::now())
+    }
+
     pub fn plan(&self) -> Plan {
         let now = Instant::now();
         let fps = self.fps.load(Ordering::Relaxed).max(1);
@@ -467,7 +474,10 @@ impl VideoTx {
                     let admitter = s.ledger.admitter(now, max);
                     let frame_budget = (u64::from(chosen) / (8 * u64::from(fps))) as usize;
                     let expected = frame_budget.min(grant.payload_bytes).max(MIN_PAYLOAD_BYTES);
-                    if !admitter.admits(queued, expected, now, now + FRAME_DEADLINE) {
+                    if (s.ledger.standing_queue() && queued >= expected.saturating_mul(2))
+                        || !admitter.admits(queued, expected, now, now + FRAME_DEADLINE)
+                    {
+                        s.media_skips += 1;
                         s.sec.skipped += 1;
                         return Plan::Skip;
                     }
@@ -476,6 +486,7 @@ impl VideoTx {
             s.pending_grant = Some(grant);
             return Plan::Encode { chosen };
         }
+        s.media_skips += 1;
         s.sec.skipped += 1;
         Plan::Skip
     }
@@ -753,11 +764,18 @@ impl VideoTx {
                         offered_frames: s.offered_frames,
                         repaired_on_time: r.repaired_on_time,
                     };
-                    s.ledger.observe(sample);
-                    let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
-                    let lost = r.shards_expected.saturating_sub(r.shards_received);
-                    s.red_ctrl.on_report(r.shards_expected, lost, r.max_run, now_ms);
-                    self.audio_red_level.store(s.red_ctrl.level(), Ordering::Relaxed);
+                    let (native, _, _) = net::pacing_path(&self.conn);
+                    let ceiling = s.max_bps.saturating_mul(5) / 4;
+                    let ceiling = native.filter(|&b| b > 0).unwrap_or(ceiling).min(ceiling);
+                    let skipped = s.media_skips;
+                    s.ledger.observe_queue(sample, skipped, ceiling);
+                    if r.shards_expected > 0 {
+                        s.ledger.observe(sample);
+                        let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
+                        let lost = r.shards_expected.saturating_sub(r.shards_received);
+                        s.red_ctrl.on_report(r.shards_expected, lost, r.max_run, now_ms);
+                        self.audio_red_level.store(s.red_ctrl.level(), Ordering::Relaxed);
+                    }
                 }
                 Some(&T_RESEND) => {
                     let Some(r) = Resend::parse(&d) else { continue };
@@ -959,6 +977,7 @@ mod tests {
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
+            media_skips: 0,
             sec: Second::default(),
             recovery_epoch: 0,
             recovery_pending: false,
@@ -1141,6 +1160,7 @@ mod tests {
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
+            media_skips: 0,
             sec: Second::default(),
             recovery_epoch: 0,
             recovery_pending: false,
@@ -1175,6 +1195,7 @@ mod tests {
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
+            media_skips: 0,
             sec: Second::default(),
             recovery_epoch: 0,
             recovery_pending: false,
@@ -1202,6 +1223,7 @@ mod tests {
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
+            media_skips: 0,
             sec: Second::default(),
             recovery_epoch: 0,
             recovery_pending: false,

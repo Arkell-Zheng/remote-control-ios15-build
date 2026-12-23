@@ -418,3 +418,150 @@ fn cellular_fading_severe_loss_with_low_queuing_delay_preserves_fec_instead_of_u
     assert!(committed.layout().parity_shards() >= 2, "expected FEC parity shards during cellular fading");
     l.discard_unsent(committed);
 }
+
+fn queue_report(l: &mut ByteLedger, at: Instant, tx: u64, rx: u64, frames: u64,
+                skipped: u64, queue: Duration, ceiling: u64) {
+    let mut next = sample(at, tx, rx, frames, frames, 0);
+    next.report.shards_expected = 100;
+    next.report.shards_received = 98;
+    l.set_queuing_delay(queue);
+    l.observe_queue(next, skipped, ceiling);
+    l.observe(next);
+}
+
+fn prime_good_demand(l: &mut ByteLedger, start: Instant, bytes: u64) -> (Instant, u64, u64) {
+    for i in 0..=2u64 {
+        queue_report(l, start + TICK*i as u32, bytes*i, bytes*i, 6*i, 0, Duration::ZERO, 25_000_000);
+    }
+    (start + 2*TICK, 2*bytes, 12)
+}
+
+#[test]
+fn deep_queue_caps_low_loss_supply_and_holds_while_draining() {
+    let start = Instant::now();
+    let mut l = ByteLedger::new(25_000_000, start, Duration::from_millis(80));
+    let (t, bytes, frames) = prime_good_demand(&mut l, start, 250_000);
+    let q = Duration::from_millis(800);
+    let ceiling = 25_000_000;
+    for i in 1..=5u64 {
+        let at = t + TICK * i as u32;
+        queue_report(&mut l, at, bytes+50_000*i, bytes+49_000*i, frames+2*i, 4*i, q, ceiling);
+        if i < 5 {
+            assert!(!matches!(l.signal(at), PathSignal::Undersupplied { .. }));
+        }
+    }
+    let at = t + 5*TICK;
+    let cap = PathSignal::Undersupplied { media_bps: 1_960_000 };
+    assert_eq!(l.signal(at), cap);
+    assert!(l.admitter(at, 1200).admits(10_000, 9_000, at, at + TICK));
+    assert!(!l.admitter(at, 1200).admits(10_000, 10_000, at, at + TICK));
+    // While still draining, our own lower offered load must not spiral the cap downward.
+    for i in 1..=15u64 {
+        let now = at + TICK*i as u32;
+        queue_report(&mut l, now, bytes+250_000+20_000*i, bytes+245_000+20_000*i,
+                     frames+10+2*i, 20+2*i, q, ceiling);
+        assert_eq!(l.signal(now), cap);
+    }
+}
+
+#[test]
+fn deep_queue_cap_releases_with_clean_delivery_and_natural_motion() {
+    let start = Instant::now();
+    let mut l = ByteLedger::new(8_000_000, start, Duration::from_millis(80));
+    let (t, bytes, frames) = prime_good_demand(&mut l, start, 100_000);
+    let q = Duration::from_millis(150);
+    for i in 1..=5u64 {
+        queue_report(&mut l, t + TICK*i as u32, bytes+50_000*i, bytes+49_000*i,
+                     frames+2*i, 4*i, q, 8_000_000);
+    }
+    let mut cap = 1_960_000;
+    assert_eq!(l.signal(t+5*TICK), PathSignal::Undersupplied { media_bps: cap });
+    let (mut tx, mut rx, mut frames) = (bytes+250_000, bytes+245_000, frames+10);
+    // During idle, a clean queue does not release the cap.
+    for i in 6..=11u32 {
+        queue_report(&mut l, t + TICK*i, tx, rx, frames, 20, Duration::ZERO, 8_000_000);
+    }
+    assert_eq!(l.signal(t+11*TICK), PathSignal::Undersupplied { media_bps: cap });
+    for i in 12..=60u32 {
+        let step = cap / 80;
+        tx += step; rx += step; frames += 4;
+        let now = t + TICK*i;
+        queue_report(&mut l, now, tx, rx, frames, 20, Duration::ZERO, 8_000_000);
+        match l.signal(now) {
+            PathSignal::Undersupplied { media_bps } => {
+                assert!(media_bps >= cap && media_bps <= cap * 5 / 4);
+                cap = media_bps;
+            }
+            PathSignal::NoEvidence => {
+                assert!(cap >= 8_000_000);
+                return;
+            }
+            other => panic!("unexpected signal on healthy motion: {other:?}"),
+        }
+    }
+    panic!("clean path never regained the native ceiling");
+}
+
+#[test]
+fn recovery_probe_rolls_back_before_refilling_the_queue() {
+    let start = Instant::now();
+    let mut l = ByteLedger::new(8_000_000, start, Duration::from_millis(80));
+    let (t, bytes, frames) = prime_good_demand(&mut l, start, 100_000);
+    for i in 1..=5u64 {
+        queue_report(&mut l, t + TICK*i as u32, bytes+50_000*i, bytes+49_000*i,
+                     frames+2*i, 4*i, Duration::from_millis(150), 8_000_000);
+    }
+    let drained = PathSignal::Undersupplied { media_bps: 1_960_000 };
+    assert_eq!(l.signal(t+5*TICK), drained);
+    for i in 1..=5u64 {
+        queue_report(&mut l, t + TICK*(5+i) as u32, bytes+250_000+25_000*i,
+                     bytes+245_000+25_000*i, frames+10+4*i, 20, Duration::ZERO, 8_000_000);
+    }
+    assert_eq!(l.signal(t+10*TICK), PathSignal::Undersupplied { media_bps: 2_450_000 });
+    queue_report(&mut l, t + 11*TICK, bytes+400_000, bytes+395_000,
+                 frames+34, 20, Duration::from_millis(60), 8_000_000);
+    assert_eq!(l.signal(t+11*TICK), drained);
+}
+
+#[test]
+fn high_reverse_rtt_without_forward_media_pressure_is_not_undersupply() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(25_000_000, t, Duration::from_millis(80));
+    let q = Duration::from_millis(150);
+    for i in 0..=20u64 {
+        let rx = if i == 1 { 0 } else { 50_000*i };
+        let at = t + TICK*i as u32;
+        queue_report(&mut l, at, 50_000*i, rx, 6*i, 0, q, 25_000_000);
+        assert!(!matches!(l.signal(at), PathSignal::Undersupplied { .. }));
+    }
+    for i in 1..=10u64 {
+        let at = t + TICK*(20+i) as u32;
+        queue_report(&mut l, at, 1_000_000+512*i, 1_000_000+512*i, 120+i, 0, q, 25_000_000);
+        assert!(!matches!(l.signal(at), PathSignal::Undersupplied { .. }));
+    }
+}
+
+#[test]
+fn reverse_report_gap_and_local_pressure_without_forward_rate_loss_do_not_cap() {
+    let start = Instant::now();
+    let mut l = ByteLedger::new(25_000_000, start, Duration::from_millis(80));
+    let (t, bytes, frames) = prime_good_demand(&mut l, start, 50_000);
+    for i in 1..=12u64 {
+        let at = t + TICK*i as u32;
+        queue_report(&mut l, at, bytes+50_000*i, bytes+50_000*(i-1),
+                     frames+6*i, 2*i, Duration::from_millis(150), 25_000_000);
+        assert!(!matches!(l.signal(at), PathSignal::Undersupplied { .. }));
+    }
+}
+
+#[test]
+fn transient_queue_spike_cannot_establish_a_sustained_shortfall() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(25_000_000, t, Duration::from_millis(80));
+    for i in 0..=9u64 {
+        let at = t + i as u32*TICK;
+        let q = Duration::from_millis(if i % 3 == 0 { 150 } else { 10 });
+        queue_report(&mut l, at, 50_000*i, 49_000*i, 2*i, 4*i, q, 25_000_000);
+        assert!(!matches!(l.signal(at), PathSignal::Undersupplied { .. }));
+    }
+}

@@ -28,6 +28,12 @@ pub struct DeliverySample {
 #[derive(Clone, Copy)]
 struct Window { s: f64, d: f64, completion: f64 }
 
+struct QueueCap {
+    media_bps: u64,
+    draining: bool,
+    probe_base: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathSignal {
     NoEvidence,
@@ -69,24 +75,118 @@ pub struct ByteLedger {
     recent_saved_until: Option<Instant>,
     recent_loss: Option<(Instant, u32, u32)>,
     queuing_delay: Option<Duration>,
+    queue_window: Option<(DeliverySample, u64)>,
+    queue_cap: Option<QueueCap>,
+    clean_bps: Option<u64>,
 }
 
 impl ByteLedger {
     pub fn new(bps: u64, now: Instant, playout: Duration) -> Self {
         Self { bps, at: now, outstanding: 0, reserved_shards: 0, overhead: (1, 1), playout,
             parity: ParityBudget::new(playout.max(Duration::from_secs(1))), last: None, previous: None,
-            evidence: None, recent_saved_until: None, recent_loss: None, queuing_delay: None }
+            evidence: None, recent_saved_until: None, recent_loss: None, queuing_delay: None,
+            queue_window: None, queue_cap: None, clean_bps: None }
     }
 
     /// Supply measured queuing delay (e.g. `srtt - min_rtt`) so cellular burst fading
     /// with low queuing delay keeps FEC active instead of tripping `Undersupplied`.
     pub fn set_queuing_delay(&mut self, delay: Duration) {
+        if self.queuing_delay.is_some_and(|old| (old > self.playout) != (delay > self.playout)) {
+            self.queue_window = None;
+        }
         self.queuing_delay = Some(delay);
+    }
+
+    /// True while measured network queuing delay exceeds the playout budget.
+    pub fn standing_queue(&self) -> bool {
+        self.queuing_delay.is_some_and(|d| d > self.playout)
+    }
+
+    /// Detect sustained deep-queue bufferbloat under low loss (where BBRv3's
+    /// `max_bw` ages slowly), drain at half delivered rate, and probe back up
+    /// once queuing delay clears under natural media demand.
+    pub fn observe_queue(&mut self, next: DeliverySample, skipped: u64, ceiling: u64) {
+        let Some(old) = self.last else { return; };
+        if next.at <= old.at || next.sent_shard_bytes < old.sent_shard_bytes
+            || next.offered_frames < old.offered_frames || next.repaired_on_time < old.repaired_on_time
+            || next.report.rx_bytes < old.report.rx_bytes || next.report.valid_frames < old.report.valid_frames
+        {
+            return;
+        }
+        let high = self.queuing_delay.is_some_and(|d| d > self.playout);
+        let low = self.queuing_delay.is_some_and(|d| d < self.playout / 2);
+
+        if !high && self.queue_cap.is_none() {
+            let span = next.at.duration_since(old.at);
+            let tx = next.sent_shard_bytes - old.sent_shard_bytes;
+            let rx = next.report.rx_bytes - old.report.rx_bytes;
+            if low && span >= self.playout / 2 && next.offered_frames - old.offered_frames >= 2
+                && rx.saturating_mul(10) >= tx.saturating_mul(9)
+            {
+                let rate = (rx as f64 * 8.0 / span.as_secs_f64()) as u64;
+                let rate = self.previous.map_or(rate, |p| rate.min((p.d * 8.0) as u64));
+                if rate > 0 { self.clean_bps = Some(rate); }
+            }
+            self.queue_window = None;
+            return;
+        }
+
+        if !low && let Some(base) = self.queue_cap.as_ref().and_then(|c| c.probe_base) {
+            self.advance(next.at);
+            if let Some(cap) = &mut self.queue_cap {
+                cap.media_bps = base;
+                cap.probe_base = None;
+            }
+            self.queue_window = None;
+        }
+
+        let (first, first_skipped) = *self.queue_window.get_or_insert((next, skipped));
+        let span = next.at.duration_since(first.at);
+        if span < self.playout.saturating_mul(4) {
+            return;
+        }
+        let tx = next.sent_shard_bytes - first.sent_shard_bytes;
+        let rx = next.report.rx_bytes - first.report.rx_bytes;
+        let frames = next.offered_frames - first.offered_frames;
+        let blocked = skipped.saturating_sub(first_skipped);
+        let delivered_bps = (rx as f64 * 8.0 / span.as_secs_f64()) as u64;
+        self.queue_window = Some((next, skipped));
+        self.advance(next.at);
+
+        if high && rx > 0 && self.queue_cap.as_ref().is_none_or(|c| !c.draining) {
+            let drop_from_clean = self.clean_bps
+                .is_some_and(|good| delivered_bps.saturating_mul(10) < good.saturating_mul(7));
+            let byte_deficit = rx.saturating_mul(10) < tx.saturating_mul(9);
+            if (blocked >= 4 || byte_deficit)
+                && (drop_from_clean || (self.clean_bps.is_none() && byte_deficit))
+            {
+                self.queue_cap = Some(QueueCap {
+                    media_bps: (delivered_bps / 2).max(1),
+                    draining: true,
+                    probe_base: None,
+                });
+            }
+        } else if low && let Some(cap) = &mut self.queue_cap {
+            let offered_bps = (tx as f64 * 8.0 / span.as_secs_f64()) as u64;
+            if frames > 0 && tx > 0 && rx > 0 && rx.saturating_mul(10) >= tx.saturating_mul(9)
+                && (blocked > 0 || offered_bps.saturating_mul(5) >= cap.media_bps.saturating_mul(4))
+            {
+                if cap.media_bps >= ceiling {
+                    self.queue_cap = None;
+                } else {
+                    cap.draining = false;
+                    cap.probe_base = Some(cap.media_bps.min(delivered_bps.max(1)));
+                    cap.media_bps = (cap.media_bps.saturating_mul(5) / 4).min(ceiling);
+                }
+            }
+        }
     }
 
     fn advance(&mut self, now: Instant) {
         if now <= self.at { return; }
-        let drained = match self.evidence {
+        let drained = if let Some(cap) = &self.queue_cap {
+            service(self.bps.min(cap.media_bps), now.duration_since(self.at))
+        } else { match self.evidence {
             Some((until, PathSignal::Undersupplied { media_bps })) if self.at < until => {
                 let cap = self.bps.min(media_bps);
                 if now <= until {
@@ -97,7 +197,7 @@ impl ByteLedger {
                 }
             }
             _ => service(self.bps, now.duration_since(self.at)),
-        };
+        } };
         self.outstanding = self.outstanding.saturating_sub(drained);
         self.at = now;
     }
@@ -194,6 +294,9 @@ impl ByteLedger {
     }
 
     pub fn signal(&self, now: Instant) -> PathSignal {
+        if let Some(cap) = &self.queue_cap {
+            return PathSignal::Undersupplied { media_bps: cap.media_bps };
+        }
         self.evidence.filter(|(until, _)| now < *until).map_or(PathSignal::NoEvidence, |(_, s)| s)
     }
 
