@@ -355,6 +355,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
             })
             .collect();
         let mut try_direct = Vec::new();
+        let mut changed = false;
         {
             let mut st = sh.st.lock().unwrap();
             // A result from before a toggle (even off then on) is no longer current.
@@ -370,14 +371,20 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
                 let was_seen = p.on_lan();
                 p.lan = Some((f.addr, Instant::now()));
-                if f.form != proto::FORM_UNKNOWN {
+                if f.form != proto::FORM_UNKNOWN && p.form != f.form {
                     p.form = f.form;
+                    changed = true;
                 }
                 if p.name.is_empty() {
-                    p.name = clean(&f.name);
+                    let next_name = clean(&f.name);
+                    if !next_name.is_empty() {
+                        p.name = next_name;
+                        changed = true;
+                    }
                 }
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
+                    changed = true;
                 }
                 let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
                 let no_direct = live_conn.is_some_and(|c| !net::has_direct_path(c));
@@ -406,6 +413,9 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                     p.last_lan_upgrade = Some(Instant::now());
                 }
                 let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
+                if !was_seen || addr_changed || kick {
+                    changed = true;
+                }
                 if addr_changed && !online {
                     p.redial = p.redial.wrapping_add(1);
                 }
@@ -420,7 +430,9 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 ep.try_direct_addr(id, addr);
             }
         }
-        sh.changed();
+        if changed {
+            sh.changed();
+        }
         let pause = DISCOVERY_EVERY.saturating_sub(Duration::from_millis(1500));
         tokio::select! {
             biased;

@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Foundation::RECT,
+        UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS},
         Graphics::{
             Dxgi::{
                 Common::{
@@ -36,8 +37,11 @@ use crate::{
     vdisplay::{self, ActivePath, VirtualDisplayManager},
 };
 
-/// How often the capture loop looks for added, removed or changed displays.
-const CHECK_EVERY: Duration = Duration::from_secs(1);
+// Switch requests, DXGI invalidation and a changed monitor count bypass the slow audit.
+const FULL_CHECK_EVERY: Duration = Duration::from_secs(30);
+const PRIVATE_DEADLINE: Duration = Duration::from_secs(1);
+// Start one capture-loop check early so normal CCD latency does not stall frames.
+const PRIVATE_PREFETCH: Duration = Duration::from_millis(800);
 
 /// What the viewer picked and what is streamed now; shared by the capture
 /// loop and the control stream. The `bool` marks detached display sessions:
@@ -179,36 +183,12 @@ impl Selection {
     }
 
     pub(crate) fn verify_private_output_reason(&self, name: &str) -> Result<(), &'static str> {
-        if !self.is_detached() {
-            let (vd, id, handoff) = {
-                let s = self.0.lock().unwrap();
-                let Some(id) = &s.private_id else { return Ok(()) };
-                (s.vdisp.clone(), id.clone(), s.bind_receipt.is_some())
-            };
-            let vd = vd.as_ref().ok_or("no_vdisp")?;
-            if handoff {
-                return check_private_source(confirmed_source_name(vd, &id), name)
-                    .map_err(|_| "handoff_source");
-            }
-            let (paths, _) = crate::ccd::query_active_config().map_err(|e| {
-                log!("privacy: CCD source verification failed: {e:#}");
-                "ccd_query"
-            })?;
-            let (live, fresh) = private_displays(vd, &paths, &id)?;
-            if !fresh || !live.iter().any(|v| v.id == id && v.device_name.eq_ignore_ascii_case(name)) {
-                log!("privacy: missing, duplicate or changed CCD source name");
-                return Err(if !fresh { "ccd_not_fresh" } else { "ccd_source_mismatch" });
-            }
-            return Ok(());
-        }
-        let (vd, id) = {
+        let sample = {
             let s = self.0.lock().unwrap();
-            let Some(id) = &s.private_id else { return Ok(()) };
-            let _pin = s.sibling.as_ref().ok_or("sibling_pin_missing")?;
-            (s.vdisp.clone(), id.clone())
+            if s.private_id.is_none() { return Ok(()); }
+            TopologySample::new(&s, self.is_detached())
         };
-        check_private_source(confirmed_source_name(vd.as_ref().ok_or("no_vdisp")?, &id), name)
-            .map_err(|_| "sibling_source")
+        sample.verify(name)
     }
 
     /// A detached request alone is not a capture target. Only a committed
@@ -375,18 +355,81 @@ struct State {
     /// The capture loop should reopen on the wanted display.
     switch: bool,
     checked: Option<Instant>,
+    private_checked: Option<Instant>,
+    monitor_count: Option<i32>,
+    pending: Option<PendingTopology>,
     factory: Option<IDXGIFactory1>,
     is_warp: bool,
     topology_worker: Option<TopologyWorker>,
     vdisp: Option<VirtualDisplayManager>,
 }
 
-// The worker owns no Selection lock. Its result belongs to the exact roster that
-// was sampled: a late response cannot reopen a newer capture or affect a privacy pin.
+// The worker reads a snapshot and owns no Selection lock. A new capture or privacy
+// handoff must never consume an asynchronous verdict about the previous output.
+struct TopologySample {
+    list: Arc<[MonitorDesc]>,
+    current: usize,
+    private_id: Option<String>,
+    receipt: Option<Arc<AtomicBool>>,
+    detached: bool,
+    sibling: bool,
+    vdisp: Option<VirtualDisplayManager>,
+}
+
+impl TopologySample {
+    fn new(s: &State, detached: bool) -> Self {
+        Self { list: s.list.clone(), current: s.current, private_id: s.private_id.clone(),
+            receipt: s.bind_receipt.clone(), detached, sibling: s.sibling.is_some(), vdisp: s.vdisp.clone() }
+    }
+
+    fn matches(&self, s: &State) -> bool {
+        Arc::ptr_eq(&self.list, &s.list) && self.current == s.current
+            && s.same_pin(self.private_id.as_deref(), self.receipt.as_ref())
+    }
+
+    fn verify(&self, name: &str) -> Result<(), &'static str> {
+        let Some(id) = &self.private_id else { return Ok(()) };
+        if self.detached && !self.sibling { return Err("sibling_pin_missing"); }
+        let vd = self.vdisp.as_ref().ok_or("no_vdisp")?;
+        if self.detached || self.receipt.is_some() {
+            return check_private_source(confirmed_source_name(vd, id), name)
+                .map_err(|_| if self.detached { "sibling_source" } else { "handoff_source" });
+        }
+        let (paths, _) = crate::ccd::query_active_config().map_err(|e| {
+            log!("privacy: CCD source verification failed: {e:#}");
+            "ccd_query"
+        })?;
+        let (live, fresh) = private_displays(vd, &paths, id)?;
+        if !fresh || !live.iter().any(|v| &v.id == id && v.device_name.eq_ignore_ascii_case(name)) {
+            log!("privacy: missing, duplicate or changed CCD source name");
+            return Err(if !fresh { "ccd_not_fresh" } else { "ccd_source_mismatch" });
+        }
+        Ok(())
+    }
+
+    fn check(&self, full: bool) -> ReopenCheck {
+        if let Err(reason) = self.verify(self.list.get(self.current).map_or("", |m| &m.name)) {
+            return ReopenCheck::PrivateSourceLost(reason);
+        }
+        if !full || self.vdisp.as_ref().is_some_and(|m| m.is_attaching()) { return ReopenCheck::None; }
+        match enumerate(self.vdisp.as_ref()) {
+            Ok((found, _)) if found.iter().map(|f| &f.desc).ne(self.list.iter()) => ReopenCheck::Changed,
+            Ok(_) => ReopenCheck::None,
+            Err(_) if self.private_id.is_some() => ReopenCheck::Changed,
+            Err(e) => { log!("display topology check failed: {e:#}"); ReopenCheck::None }
+        }
+    }
+}
+
+struct PendingTopology {
+    sample: Arc<TopologySample>,
+    started: Instant,
+    reply: mpsc::Receiver<ReopenCheck>,
+}
+
 #[derive(Default)]
 struct TopologyMailbox {
-    job: Option<(Arc<[MonitorDesc]>, Option<VirtualDisplayManager>)>,
-    changed: Option<Arc<[MonitorDesc]>>,
+    job: Option<(Arc<TopologySample>, bool, mpsc::Sender<ReopenCheck>)>,
     stop: bool,
 }
 
@@ -404,29 +447,21 @@ impl TopologyWorker {
             loop {
                 let mut state = wake.wait_while(lock.lock().unwrap(), |s| !s.stop && s.job.is_none()).unwrap();
                 if state.stop { return; }
-                let (list, vdisp) = state.job.take().unwrap();
+                let (sample, full, reply) = state.job.take().unwrap();
                 drop(state);
-                if vdisp.as_ref().is_some_and(|m| m.is_attaching()) { continue; }
-                match enumerate(vdisp.as_ref()) {
-                    Ok((found, _)) if found.iter().map(|f| &f.desc).ne(list.iter()) => {
-                        lock.lock().unwrap().changed = Some(list);
-                    }
-                    Ok(_) => {}
-                    Err(e) => log!("display topology check failed: {e:#}"),
-                }
+                let _ = reply.send(sample.check(full)); // A newer capture may have discarded the receiver.
             }
         });
         Self { mailbox, thread: Some(thread) }
     }
 
-    fn request(&self, list: Arc<[MonitorDesc]>, vdisp: Option<VirtualDisplayManager>) {
+    fn request(&self, sample: TopologySample, full: bool, started: Instant) -> PendingTopology {
+        let sample = Arc::new(sample);
+        let (send, reply) = mpsc::channel();
         let (lock, wake) = &*self.mailbox;
-        lock.lock().unwrap().job = Some((list, vdisp));
+        lock.lock().unwrap().job = Some((sample.clone(), full, send));
         wake.notify_one();
-    }
-
-    fn changed(&self, list: &Arc<[MonitorDesc]>) -> bool {
-        self.mailbox.0.lock().unwrap().changed.take().is_some_and(|sample| Arc::ptr_eq(&sample, list))
+        PendingTopology { sample, started, reply }
     }
 }
 
@@ -977,6 +1012,8 @@ pub(crate) fn open_snapshot(sel: &Selection, cached_gpu: &mut Option<Gpu>, snaps
     s.current = i;
     s.switch = false;
     s.checked = Some(Instant::now());
+    s.private_checked = private_id.as_ref().and(s.checked);
+    s.monitor_count = Some(unsafe { GetSystemMetrics(SM_CMONITORS) });
     drop(s);
 
     let f = found.swap_remove(i);
@@ -1224,40 +1261,49 @@ pub enum ReopenCheck {
 /// the viewer picked another display, displays changed, or private CCD
 /// isolation failed.
 pub fn should_reopen(sel: &Selection) -> ReopenCheck {
-    let (vdisp, verify_source) = {
-        let mut s = sel.0.lock().unwrap();
+    let mut s = sel.0.lock().unwrap();
+    loop {
         if s.switch || s.factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) {
             return ReopenCheck::Changed;
         }
-        if s.private_id.is_none() && s.topology_worker.as_ref().is_some_and(|w| w.changed(&s.list)) {
-            return ReopenCheck::Changed;
+        let now = Instant::now();
+        // Monitor hot-plug on the same adapter need not invalidate its DXGI factory.
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        if s.monitor_count.replace(count).is_some_and(|prev| prev != count) { s.checked = None; }
+        let private = s.private_id.is_some();
+        let age = s.private_checked.map_or(Duration::MAX, |t| now.duration_since(t));
+        if let Some(p) = s.pending.take() && p.sample.matches(&s) {
+            let result = match p.reply.try_recv() {
+                Ok(ReopenCheck::None) if private && now.duration_since(p.started) >= PRIVATE_DEADLINE => {
+                    // A suspended capture may wake with yesterday's positive verdict in the mailbox.
+                    s.private_checked = Some(p.started);
+                    continue;
+                }
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) if !private || age < PRIVATE_DEADLINE => {
+                    s.pending = Some(p);
+                    return ReopenCheck::None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // A slow CCD call cannot extend the last witness. Wait without
+                    // holding the selection lock; recheck the pin before using it.
+                    drop(s);
+                    let result = p.reply.recv().expect("display topology worker stopped");
+                    s = sel.0.lock().unwrap();
+                    if s.switch || !p.sample.matches(&s) { continue; }
+                    result
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("display topology worker stopped"),
+            };
+            if private { s.private_checked = Some(p.started); }
+            return result;
         }
-        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return ReopenCheck::None; }
-        s.checked = Some(Instant::now());
-        if s.private_id.is_none() {
-            let (list, vdisp) = (s.list.clone(), s.vdisp.clone());
-            s.topology_worker.get_or_insert_with(TopologyWorker::start).request(list, vdisp);
-            return ReopenCheck::None;
-        }
-        (s.vdisp.clone(), s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
-    };
-    // A clone can change CCD topology while leaving DXGI's display list unchanged.
-    if let Err(reason) = sel.verify_private_output_reason(&verify_source) {
-        return ReopenCheck::PrivateSourceLost(reason);
-    }
-    if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
-        return ReopenCheck::None;
-    }
-    let Ok((found, _)) = enumerate(vdisp.as_ref()) else {
-        return ReopenCheck::Changed;
-    };
-    let s = sel.0.lock().unwrap();
-    let changed = found.len() != s.list.len() || found.iter().zip(s.list.iter()).any(|(f, m)| f.desc != *m);
-    if changed {
-        log!("displays changed ({} now)", found.len());
-        ReopenCheck::Changed
-    } else {
-        ReopenCheck::None
+        let full = s.checked.is_none_or(|t| now.duration_since(t) >= FULL_CHECK_EVERY);
+        if !full && (!private || age < PRIVATE_PREFETCH) { return ReopenCheck::None; }
+        if full { s.checked = Some(now); }
+        let sample = TopologySample::new(&s, sel.is_detached());
+        s.pending = Some(s.topology_worker.get_or_insert_with(TopologyWorker::start).request(sample, full, now));
+        if !private || age < PRIVATE_DEADLINE { return ReopenCheck::None; }
     }
 }
 
@@ -1748,14 +1794,99 @@ mod tests {
 
     #[test]
     fn late_worker_result_is_tied_to_the_open_roster() {
-        let worker = TopologyWorker::start();
-        let opened: Arc<[MonitorDesc]> = vec![mon("A", 0, true)].into();
-        let reopened: Arc<[MonitorDesc]> = opened.to_vec().into();
-        worker.mailbox.0.lock().unwrap().changed = Some(opened.clone());
-        assert!(!worker.changed(&reopened));
-        worker.mailbox.0.lock().unwrap().changed = Some(opened.clone());
-        assert!(worker.changed(&opened));
-        assert!(!worker.changed(&opened));
+        let sel = Selection::default();
+        let mut s = sel.0.lock().unwrap();
+        s.list = vec![mon("A", 0, true)].into();
+        let sample = TopologySample::new(&s, false);
+        assert!(sample.matches(&s));
+        s.list = s.list.to_vec().into();
+        assert!(!sample.matches(&s));
+        let (send, reply) = mpsc::channel();
+        send.send(ReopenCheck::Changed).unwrap();
+        s.pending = Some(PendingTopology { sample: Arc::new(sample), started: Instant::now(), reply });
+        s.checked = Some(Instant::now());
+        drop(s);
+        assert_eq!(should_reopen(&sel), ReopenCheck::None, "obsolete verdict discarded");
+        let mut s = sel.0.lock().unwrap();
+        let (send, reply) = mpsc::channel();
+        send.send(ReopenCheck::Changed).unwrap();
+        s.pending = Some(PendingTopology { sample: Arc::new(TopologySample::new(&s, false)), started: Instant::now(), reply });
+        drop(s);
+        assert_eq!(should_reopen(&sel), ReopenCheck::Changed);
+        assert_eq!(should_reopen(&sel), ReopenCheck::None, "verdict consumed once");
+        let mut s = sel.0.lock().unwrap();
+        s.private_id = Some("A".into());
+        s.bind_receipt = Some(Arc::new(AtomicBool::new(false)));
+        let pin = TopologySample::new(&s, false);
+        assert!(pin.matches(&s));
+        s.bind_receipt = Some(Arc::new(AtomicBool::new(false)));
+        assert!(!pin.matches(&s), "A/B/A handoff must reject the first A's verdict");
+    }
+
+    #[test]
+    fn idle_topology_skips_one_second_full_audit_and_count_changes_bypass_timer() {
+        let sel = Selection::default();
+        sel.0.lock().unwrap().checked = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(should_reopen(&sel), ReopenCheck::None);
+        assert!(sel.0.lock().unwrap().pending.is_none());
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        sel.0.lock().unwrap().monitor_count = Some(count + 1);
+        assert_eq!(should_reopen(&sel), ReopenCheck::None);
+        assert!(sel.0.lock().unwrap().pending.is_some());
+        let idle = Selection::default();
+        idle.0.lock().unwrap().checked = Some(Instant::now() - FULL_CHECK_EVERY);
+        assert_eq!(should_reopen(&idle), ReopenCheck::None);
+        assert!(idle.0.lock().unwrap().pending.is_some());
+    }
+
+    #[test]
+    fn private_probe_runs_before_deadline_and_fails_closed_without_a_witness() {
+        let sel = Selection::default();
+        sel.protect("A".into(), false);
+        {
+            let mut s = sel.0.lock().unwrap();
+            s.checked = Some(Instant::now());
+            s.private_checked = Some(Instant::now() - PRIVATE_PREFETCH);
+        }
+        assert_eq!(should_reopen(&sel), ReopenCheck::None);
+        assert!(sel.0.lock().unwrap().pending.is_some());
+        sel.0.lock().unwrap().private_checked = Some(Instant::now() - PRIVATE_DEADLINE);
+        assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost("no_vdisp"));
+    }
+
+    #[test]
+    fn private_probe_rechecks_an_unread_positive_after_a_capture_stall() {
+        let sel = Selection::default();
+        sel.protect("A".into(), false);
+        let (send, reply) = mpsc::channel();
+        send.send(ReopenCheck::None).unwrap();
+        {
+            let mut s = sel.0.lock().unwrap();
+            let old = Instant::now() - PRIVATE_DEADLINE;
+            s.checked = Some(Instant::now());
+            s.private_checked = Some(old);
+            s.pending = Some(PendingTopology { sample: Arc::new(TopologySample::new(&s, false)), started: old, reply });
+        }
+        assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost("no_vdisp"));
+    }
+
+    #[test]
+    fn overdue_private_probe_waits_for_its_result_before_releasing_capture() {
+        let sel = Selection::default();
+        sel.protect("A".into(), false);
+        let (send, reply) = mpsc::channel();
+        {
+            let mut s = sel.0.lock().unwrap();
+            s.private_checked = Some(Instant::now() - PRIVATE_DEADLINE);
+            s.pending = Some(PendingTopology { sample: Arc::new(TopologySample::new(&s, false)), started: Instant::now(), reply });
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                send.send(ReopenCheck::PrivateSourceLost(CCD_PHYSICAL_ACTIVE)).unwrap();
+            });
+            assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost(CCD_PHYSICAL_ACTIVE));
+        });
     }
 
     #[test]

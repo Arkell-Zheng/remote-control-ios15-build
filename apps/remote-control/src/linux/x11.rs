@@ -252,6 +252,7 @@ pub fn run(
     response: Sender<Msg>,
     cursor: watch::Sender<CursorSync>,
     target_fps: Arc<AtomicU32>,
+    mut refresh: impl FnMut() -> bool,
 ) -> Result<()> {
     local_session()?;
     ensure!(control || clipboard.is_none(), "clipboard requires an explicit control grant");
@@ -271,7 +272,7 @@ pub fn run(
     let root = screen.root;
     ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "XWayland is not a desktop capture backend");
     watch_saver(&conn, root)?;
-    let image = image::Image::new(&conn, screen)?;
+    let mut image = image::Image::new(&conn, screen)?;
     let mut cursor = X11Cursor::new(&conn, root, image.width, image.height, cursor);
     let cursor_dirty = Cell::new(false);
     let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
@@ -323,9 +324,11 @@ pub fn run(
             if !(sink.paused)() {
                 match frames.try_reserve() {
                     Ok(slot) => {
-                        let frame = image.capture(sink.pool.try_recv().unwrap_or_default())?;
+                        let frame = image.capture(refresh(), || sink.pool.try_recv().unwrap_or_default())?;
                         guard(&input)?;
-                        slot.send(frame);
+                        if let Some(frame) = frame {
+                            slot.send(frame);
+                        }
                     }
                     Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
                     Err(TrySendError::Closed(_)) => break,
@@ -748,11 +751,11 @@ mod tests {
         let screen = &conn.setup().roots[screen];
         let root = screen.root;
         watch_saver(&conn, root)?;
-        let image = image::Image::new(&conn, screen)?;
+        let mut image = image::Image::new(&conn, screen)?;
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().foreground(0x123456))?.check()?;
         conn.poly_fill_rectangle(root, gc, &[Rectangle { x: 0, y: 0, width: 8, height: 8 }])?.check()?;
-        let frame = image.capture(Vec::new())?;
+        let frame = image.capture(false, Vec::new)?.expect("first frame");
         assert_eq!(&frame.bgra[..3], &[0x56, 0x34, 0x12]);
         let visible = frame.stride * frame.height as usize;
         assert_eq!(&frame.bgra[visible..], &[0; 16]);

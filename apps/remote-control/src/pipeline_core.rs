@@ -201,6 +201,9 @@ pub(crate) enum Next {
 /// After a screen change, the same picture is encoded again for at most this
 /// long...
 pub(crate) const REFINE: Duration = Duration::from_secs(4);
+/// Shorter still-picture refine window when running on the CPU software encoder.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const REFINE_SW: Duration = Duration::from_secs(1);
 /// ...waiting this long after the last real screen update before starting to
 /// re-encode the still picture, so refining never races a live 60 Hz drag or
 /// scroll and steals its encode slot.
@@ -300,6 +303,20 @@ pub fn auto_bps(w: u32, h: u32, fps: u32) -> u32 {
 pub(crate) fn stream_fps(q: &Quality, cfg: &PipeConfig, refresh_hz: u32) -> u32 {
     let wanted = if q.fps == 0 { 60 } else { q.fps as u32 };
     wanted.min(cfg.max_fps).min(refresh_hz).max(1)
+}
+
+/// Caps software-encoder fallback to at most 1080p (orientation-aware) and 30 fps
+/// so a missing hardware encoder does not saturate the host CPU.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cap_software_stream(w: u32, h: u32, fps: u32) -> ((u32, u32), u32) {
+    let capped_fps = fps.clamp(1, 30);
+    let (max_w, max_h) = if w >= h { (1920u32, 1080u32) } else { (1080u32, 1920u32) };
+    if w <= max_w && h <= max_h {
+        return ((w, h), capped_fps);
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    let fit = |v: u32| ((v as f64 * scale).round() as u32).max(2) & !1;
+    ((fit(w), fit(h)), capped_fps)
 }
 
 /// The highest bitrate to stream at for a `w` x `h` picture at `fps`.
@@ -556,6 +573,14 @@ pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, exp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_fallback_caps_size_and_fps() {
+        assert_eq!(cap_software_stream(3840, 2160, 60), ((1920, 1080), 30));
+        assert_eq!(cap_software_stream(2560, 1440, 120), ((1920, 1080), 30));
+        assert_eq!(cap_software_stream(1440, 2560, 60), ((1080, 1920), 30));
+        assert_eq!(cap_software_stream(1280, 720, 24), ((1280, 720), 24));
+    }
 
     #[test]
     fn a_slow_link_streams_a_smaller_picture() {

@@ -191,11 +191,24 @@ impl Sent {
 }
 
 impl SentEntry {
+    fn data_count(&self) -> usize {
+        self.packets.slice_at(0).and_then(ShardHeader::parse)
+            .map_or(0, |(h, _)| usize::from(h.data).min(self.packets.len()))
+    }
+
+    fn wanted_bytes(&self, r: &Resend) -> usize {
+        let count = if r.shards.is_empty() {
+            self.data_count()
+        } else {
+            r.shards.iter().filter(|&&i| usize::from(i) < self.packets.len()).count()
+        };
+        count * self.packets.pkt_len
+    }
+
     fn wanted(&self, r: &Resend) -> Vec<Bytes> {
         let pick = |p: &[u8]| Bytes::from(wire::resent_shard(p));
         if r.shards.is_empty() {
-            let data = self.packets.slice_at(0).and_then(ShardHeader::parse).map_or(0, |(h, _)| h.data as usize);
-            (0..data.min(self.packets.len())).filter_map(|i| self.packets.slice_at(i)).map(pick).collect()
+            (0..self.data_count()).filter_map(|i| self.packets.slice_at(i)).map(pick).collect()
         } else {
             r.shards.iter().filter_map(|&i| self.packets.slice_at(i as usize)).map(pick).collect()
         }
@@ -775,12 +788,11 @@ impl VideoTx {
                         let generation = sent.generation;
                         if !self.output.permits(generation) { continue; }
                         let Some(entry) = sent.entry_mut(r.frame) else { continue };
-                        let packets = entry.wanted(&r);
-                        let selected_bytes: usize = packets.iter().map(Bytes::len).sum();
+                        let selected_bytes = entry.wanted_bytes(&r);
                         if !admitter.admit_rtx(&mut entry.rtx, queued, selected_bytes, now, entry.deadline, rtt) {
                             continue;
                         }
-                        (generation, packets)
+                        (generation, entry.wanted(&r))
                     };
                     let mut resent_shards = 0u64;
                     let mut resent_bytes = 0usize;
@@ -917,6 +929,27 @@ mod tests {
         fence.block();
         assert!(!fence.resume_verified(blocked, true));
         assert!(!fence.permits(fence.generation()));
+    }
+
+    #[test]
+    fn wanted_bytes_matches_materialized_resends() {
+        let body = [0xab; 36];
+        let layout = ShardLayout::new(body.len(), wire::SHARD_HDR + 16).with_parity(1);
+        let encoded = FrameEncoder::new().encode_frame_parts_with_layout(7, &[], &body, layout);
+        let now = Instant::now();
+        let entry = SentEntry {
+            frame: 7, sent_at: now, deadline: now, rtx: RtxOnce::default(),
+            packets: PacketSlab::new(Bytes::from(encoded.slab), encoded.pkt_len),
+        };
+        for (indices, expected) in [
+            (&[][..], &[0, 1, 2][..]), (&[3, 0], &[3, 0]), (&[2, 4, 2], &[2, 2]), (&[4, u16::MAX], &[]),
+        ] {
+            let r = Resend { frame: 7, shards: indices.to_vec() };
+            let packets = entry.wanted(&r);
+            assert_eq!(entry.wanted_bytes(&r), packets.iter().map(Bytes::len).sum::<usize>());
+            let order: Vec<_> = packets.iter().map(|p| ShardHeader::parse(p).unwrap().0.index).collect();
+            assert_eq!(order, expected);
+        }
     }
 
     #[test]

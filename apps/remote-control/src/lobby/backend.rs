@@ -689,6 +689,7 @@ struct Sh {
     warm_prewarmed: AtomicBool,
     file_events: Mutex<Vec<FileUiEvent>>,
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
+    file_jobs_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Arc<Snap>>,
     /// Bumped before mutations and explicit refreshes so older in-flight polls
     /// never overwrite fresher snapshots.
@@ -1013,6 +1014,17 @@ impl Sh {
                 peers.insert(*peer);
             } else {
                 peers.remove(peer);
+            }
+            drop(peers);
+            let mut jobs_peers = self.file_jobs_peers.lock().unwrap();
+            if jobs.is_empty() {
+                let had_jobs = jobs_peers.remove(peer);
+                let has_queued = events.iter().any(|e| matches!(e, FileUiEvent::Jobs { peer: p, .. } if p == peer));
+                if !had_jobs && !has_queued {
+                    return;
+                }
+            } else {
+                jobs_peers.insert(*peer);
             }
         }
         let notify = matches!(event, FileUiEvent::Text { .. });
@@ -1358,6 +1370,7 @@ impl Backend {
             warm_prewarmed: AtomicBool::new(false),
             file_events: Mutex::default(),
             file_task_peers: Mutex::default(),
+            file_jobs_peers: Mutex::default(),
             snap: Mutex::default(),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),

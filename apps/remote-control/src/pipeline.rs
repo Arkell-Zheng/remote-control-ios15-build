@@ -45,6 +45,7 @@ use windows::Win32::{
             DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
     },
+    Media::MediaFoundation::{IMFMediaBuffer, IMFSample},
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
@@ -65,8 +66,9 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, encode_size, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, capture_wait, log_refined,
-    normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change, stream_bps, stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, REFINE_SW, cap_software_stream,
+    capture_wait, log_refined, normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change,
+    stream_bps, stream_fps,
 };
 
 /// HEVC encoders built before H.264 takes over for the session.
@@ -1119,14 +1121,23 @@ enum EncodeBridge {
     /// Last-resort CPU software H.264 MFT when no hardware encoder works on any GPU.
     Software {
         src_staging: ID3D11Texture2D,
-        cached_slot_gen: Option<(usize, u64)>,
+        cached: Option<((usize, u64), IMFMediaBuffer)>,
         width: u32,
         height: u32,
     },
 }
 
-fn should_readback_nv12(cached: Option<(usize, u64)>, slot: usize, slot_gen: u64) -> bool {
-    slot_gen == 0 || cached != Some((slot, slot_gen))
+/// A fresh sample owns each submission's timestamp; only its immutable pixels are shared.
+fn software_sample(cached: &mut Option<((usize, u64), IMFMediaBuffer)>, key: (usize, u64),
+    readback: impl FnOnce() -> Result<IMFSample>) -> Result<IMFSample> {
+    if let Some((prev, buf)) = cached && *prev == key {
+        let sample = mf::create_sample()?;
+        unsafe { sample.AddBuffer(&*buf)?; }
+        return Ok(sample);
+    }
+    let sample = readback()?;
+    *cached = if key.1 != 0 { Some((key, unsafe { sample.GetBufferByIndex(0)? })) } else { None };
+    Ok(sample)
 }
 
 #[derive(Debug)]
@@ -1237,37 +1248,21 @@ impl EncodeBridge {
                 }
                 enc.encode(&dst_pics[slot], timeout)
             }
-            EncodeBridge::Software { src_staging, cached_slot_gen, width, height } => {
-                let readback = should_readback_nv12(*cached_slot_gen, slot, slot_gen);
-                let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
-                unsafe {
-                    if readback {
-                        gpu.ctx.CopyResource(&*src_staging, pic);
-                    }
-                    gpu.ctx
-                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+            EncodeBridge::Software { src_staging, cached, width, height } => {
+                let sample = software_sample(cached, (slot, slot_gen), || unsafe {
+                    gpu.ctx.CopyResource(&*src_staging, pic);
+                    let mut src = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.ctx.Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src))
                         .context("Map software encoder src staging")?;
-                }
-                let mut mapped = true;
-                let res = enc.encode_nv12_with(|dst| unsafe {
-                    copy_nv12_planes(
-                        src_map.pData as *const u8,
-                        src_map.RowPitch as usize,
-                        dst.as_mut_ptr(),
-                        *width as usize,
-                        *width as usize,
-                        *height as usize,
-                    );
+                    let w = *width as usize;
+                    let h = *height as usize;
+                    let sample = mf::sample_from_writer(w * h * 3 / 2, 0, |dst| {
+                        copy_nv12_planes(src.pData.cast(), src.RowPitch as usize, dst.as_mut_ptr(), w, w, h);
+                    });
                     gpu.ctx.Unmap(&*src_staging, 0);
-                    mapped = false;
-                });
-                if mapped {
-                    unsafe { gpu.ctx.Unmap(&*src_staging, 0) };
-                }
-                if readback && res.is_ok() {
-                    *cached_slot_gen = (slot_gen != 0).then_some((slot, slot_gen));
-                }
-                res
+                    sample
+                })?;
+                enc.encode_nv12_sample(sample)
             }
         }
     }
@@ -1346,14 +1341,15 @@ fn open_encoder_with_fallback(
         }
     }
 
-    match Encoder::new_software(w, h, fps, bitrate) {
+    let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
+    match Encoder::new_software(sw_w, sw_h, sw_fps, bitrate) {
         Ok(enc) => {
-            let src_staging = nv12_staging_texture(gpu, w, h, D3D11_CPU_ACCESS_READ)?;
+            let src_staging = nv12_staging_texture(gpu, sw_w, sw_h, D3D11_CPU_ACCESS_READ)?;
             log!("no hardware encoder available; using {}", enc.name);
             Ok((
                 enc,
-                EncodeBridge::Software { src_staging, cached_slot_gen: None, width: w, height: h },
-                (w, h),
+                EncodeBridge::Software { src_staging, cached: None, width: sw_w, height: sw_h },
+                (sw_w, sw_h),
             ))
         }
         Err(e) => Err(e.context("no hardware or software encoder available")),
@@ -1676,7 +1672,7 @@ fn stream(
     let full_fps = stream_fps(&quality, &cfg, refresh);
     let picture_size = full;
     let mut max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
-    let ((w, h), fps) = auto.pick(quality, full, full_fps);
+    let ((mut w, mut h), mut fps) = auto.pick(quality, full, full_fps);
     tx.configure(fps, max_bps as f64);
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut probe = (!gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid)
@@ -1704,9 +1700,20 @@ fn stream(
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
         open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
+    if enc.is_software() {
+        let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
+        if (sw_w, sw_h, sw_fps) != (w, h, fps) {
+            w = sw_w;
+            h = sw_h;
+            fps = sw_fps;
+            max_bps = stream_bps(&quality, &cfg, w, h, fps);
+            tx.configure(fps, max_bps as f64);
+        }
+    }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
-    if !quirks.dies && start_bps < max_bps {
+    let start_bps = start_bps.min(max_bps);
+    if !quirks.dies && start_bps < create_bps {
         let _ = enc.set_bitrate(start_bps);
     }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
@@ -1912,7 +1919,7 @@ fn stream(
                 due = None;
             }
         }
-        if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if !enc.is_software() && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
             return Ok(Next::Picture);
         }
         // Service mode: do not count on the duplication to report a desktop
@@ -2423,7 +2430,7 @@ fn stream(
             refined.0 += 1;
             refined.1 += e.data.len();
             let len = e.data.len();
-            flat_run = if enc.is_qsv() && refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
+            flat_run = if (enc.is_qsv() || enc.is_software()) && refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
             last_refine_bytes = len;
             if tiny_run >= refine_tiny_run(fps) {
                 log_refined(&refined, "nothing left to add");
@@ -2438,7 +2445,7 @@ fn stream(
             if refine_until.is_none() {
                 refined = (0, 0, Instant::now());
             }
-            refine_until = Some(Instant::now() + REFINE);
+            refine_until = Some(Instant::now() + if enc.is_software() { REFINE_SW } else { REFINE });
             tiny_run = 0;
             flat_run = 0;
             last_refine_bytes = 0;
@@ -2686,12 +2693,33 @@ mod tests {
     }
 
     #[test]
-    fn software_bridge_readback_cache_reuses_unchanged_slot_gen() {
-        assert!(super::should_readback_nv12(None, 0, 1));
-        assert!(super::should_readback_nv12(Some((0, 0)), 0, 0), "gen 0 never hits cache");
-        assert!(!super::should_readback_nv12(Some((0, 1)), 0, 1), "same (slot, gen) skips GPU readback");
-        assert!(super::should_readback_nv12(Some((0, 1)), 1, 1), "different slot forces readback");
-        assert!(super::should_readback_nv12(Some((0, 1)), 0, 2), "newer generation forces readback");
+    fn software_bridge_readback_cache_reuses_unchanged_slot_gen() -> anyhow::Result<()> {
+        let mut enc = super::Encoder::new_software(320, 180, 30, 1_000_000)?;
+        let mut cached = None;
+        let mut reads = 0u8;
+        let mut frames = 0;
+        let mut previous: Option<(IMFSample, i64)> = None;
+        for (key, expected) in [((0, 1), 1), ((0, 1), 1), ((1, 1), 2), ((1, 2), 3),
+            ((1, 0), 4), ((1, 0), 5), ((1, 2), 6), ((1, 2), 6)] {
+            let sample = super::software_sample(&mut cached, key, || {
+                reads += 1;
+                crate::mf::sample_from_writer(320 * 180 * 3 / 2, 0, |dst| dst.fill(32 * reads))
+            })?;
+            assert_eq!(reads, expected);
+            assert!(crate::mf::bytes_from_sample(&sample)?.iter().all(|&b| b == 32 * expected));
+            if let Some(frame) = enc.encode_nv12_sample(sample.clone())? {
+                assert!(!frame.data.is_empty());
+                frames += 1;
+            }
+            let pts = unsafe { sample.GetSampleTime()? };
+            if let Some((prior, prior_pts)) = previous {
+                assert_eq!(unsafe { prior.GetSampleTime()? }, prior_pts);
+                assert_eq!(pts - prior_pts, 10_000_000 / 30);
+            }
+            previous = Some((sample, pts));
+        }
+        assert!(frames >= 2);
+        Ok(())
     }
 
     #[test]

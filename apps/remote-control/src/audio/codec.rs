@@ -38,7 +38,7 @@ impl Encoder {
         let channels = channels.clamp(1, 2);
         let mut enc = OpusEncoder::new(SAMPLE_RATE as i32, channels as usize, Application::Audio)?;
         enc.bitrate_bps = target_bitrate_bps(channels, 0);
-        enc.complexity = 10;
+        enc.complexity = 5;
         enc.max_bandwidth = Bandwidth::Fullband;
         enc.force_bandwidth = Some(Bandwidth::Fullband);
         enc.signal_type = Some(SignalType::Music);
