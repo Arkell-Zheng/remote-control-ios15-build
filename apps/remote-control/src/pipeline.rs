@@ -1677,6 +1677,7 @@ fn stream(
     let picture_size = full;
     let mut max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
     let ((w, h), fps) = auto.pick(quality, full, full_fps);
+    let mut enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
     tx.configure(fps, max_bps as f64);
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut probe = (!gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid)
@@ -1688,7 +1689,7 @@ fn stream(
     let yuv444 = can444 && quality.yuv444;
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
-    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
+    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, enc_max_bps);
     // A rejected 444 format restarts only this picture. A lost device needs the outer capture recovery.
     macro_rules! picture_result {
         ($r:expr) => { match $r {
@@ -1700,13 +1701,13 @@ fn stream(
             r => r?,
         }};
     }
-    let create_bps = if quirks.dies { start_bps } else { max_bps };
+    let create_bps = if quirks.dies { start_bps } else { enc_max_bps };
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
         open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
-    if !quirks.dies && start_bps < max_bps {
+    if !quirks.dies && start_bps < enc_max_bps {
         let _ = enc.set_bitrate(start_bps);
     }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
@@ -1882,8 +1883,9 @@ fn stream(
             }
             quality = normalized;
             max_bps = stream_bps(&quality, &cfg, picture_size.0, picture_size.1, full_fps);
+            enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
             tx.configure(fps, f64::from(max_bps));
-            let rate = (tx.bitrate() as u32).min(max_bps);
+            let rate = (tx.bitrate() as u32).min(enc_max_bps);
             if rate != enc.bitrate {
                 if quirks.dies || enc.max_bitrate().is_some_and(|cap| rate > cap) {
                     return Ok(Next::Picture);
@@ -2117,7 +2119,7 @@ fn stream(
             if due.is_some_and(|d| Instant::now() < d) {
                 continue;
             }
-            let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
+            let expensive = enc.is_qsv() || enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
             let Plan::Encode { chosen } = tx.plan() else {
                 // Pace to the next frame slot so we don't spin-call tx.plan() while
                 // the send buffer drains. A real screen update stays pending: it
@@ -2138,7 +2140,7 @@ fn stream(
             } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
                 && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
             {
-                let rate = chosen;
+                let rate = chosen.min(enc_max_bps);
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
@@ -2155,7 +2157,7 @@ fn stream(
                     // once the link carries more, only a new encoder can follow.
                     // It starts with a key frame, so only for a clearly higher
                     // rate. Room for twice the rate, so a climbing rate needs few of them.
-                    let room = (rate as u64 * 2).min(max_bps as u64) as u32;
+                    let room = (rate as u64 * 2).min(enc_max_bps as u64) as u32;
                     log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
                     enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444));
                     announce_444 = yuv444;

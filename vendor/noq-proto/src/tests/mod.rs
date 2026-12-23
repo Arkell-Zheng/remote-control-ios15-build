@@ -2778,6 +2778,81 @@ fn datagram_unsupported() {
 }
 
 #[test]
+fn stream_priority_relative_to_datagrams() {
+    let _guard = subscribe();
+
+    // (a) A priority > 0 stream emits before queued full-MTU datagrams.
+    {
+        let mut pair = Pair::default();
+        let (client_ch, _) = pair.connect();
+        let max_dgram = pair.client_datagrams(client_ch).max_size().unwrap();
+        for _ in 0..2 {
+            pair.client_datagrams(client_ch)
+                .send(vec![0xAA; max_dgram].into(), false)
+                .unwrap();
+        }
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).set_priority(1).unwrap();
+        pair.client_send(client_ch, s)
+            .write(&vec![0x11; 64])
+            .unwrap();
+
+        let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+        let now = pair.time;
+        let mut buf = Vec::new();
+        assert!(
+            pair.client_conn_mut(client_ch)
+                .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+                .is_some()
+        );
+        let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+        assert!(
+            after.stream > before.stream,
+            "priority > 0 stream should emit in the first packet"
+        );
+        assert_eq!(
+            after.datagram, before.datagram,
+            "full-MTU datagram should not preempt priority > 0 stream"
+        );
+    }
+
+    // (b) Queued full-MTU datagrams emit before a priority < 0 stream.
+    {
+        let mut pair = Pair::default();
+        let (client_ch, _) = pair.connect();
+        let max_dgram = pair.client_datagrams(client_ch).max_size().unwrap();
+        for _ in 0..2 {
+            pair.client_datagrams(client_ch)
+                .send(vec![0xBB; max_dgram].into(), false)
+                .unwrap();
+        }
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).set_priority(-1).unwrap();
+        pair.client_send(client_ch, s)
+            .write(&vec![0x22; 64])
+            .unwrap();
+
+        let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+        let now = pair.time;
+        let mut buf = Vec::new();
+        assert!(
+            pair.client_conn_mut(client_ch)
+                .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+                .is_some()
+        );
+        let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+        assert!(
+            after.datagram > before.datagram,
+            "queued full-MTU datagram should emit before priority < 0 stream"
+        );
+        assert_eq!(
+            after.stream, before.stream,
+            "priority < 0 stream should not preempt queued full-MTU datagram"
+        );
+    }
+}
+
+#[test]
 fn large_initial() {
     let _guard = subscribe();
     let server_config =

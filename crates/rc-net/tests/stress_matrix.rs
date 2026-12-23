@@ -21,7 +21,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr,
-    endpoint::{Connection, PathId, QuicTransportConfig, RelayMode, presets},
+    endpoint::{Connection, IdleTimeout, PathId, QuicTransportConfig, RelayMode, presets},
 };
 use noq_proto::congestion::{Bbr3Config, ControllerFactory};
 use rc_proto::proto::ALPN;
@@ -30,6 +30,8 @@ use tokio::{
     net::UdpSocket,
     time::{sleep, sleep_until, timeout},
 };
+
+const MAX_DATAGRAM: usize = 1100;
 
 #[cfg(windows)]
 struct HighResTimer;
@@ -228,8 +230,9 @@ impl ChannelProfile {
 
 struct DirState {
     rng: fastrand::Rng,
-    tokens: f64,
+    tokens: Option<f64>,
     last_token_refill: tokio::time::Instant,
+    last_tick: tokio::time::Instant,
     fifo_next_free: tokio::time::Instant,
     ge_bad: bool,
     burst_drop_rem: usize,
@@ -245,8 +248,9 @@ impl DirState {
     fn new(seed: u64, now: tokio::time::Instant) -> Self {
         Self {
             rng: fastrand::Rng::with_seed(seed),
-            tokens: 0.0,
+            tokens: None,
             last_token_refill: now,
+            last_tick: now,
             fifo_next_free: now,
             ge_bad: false,
             burst_drop_rem: 0,
@@ -260,6 +264,9 @@ impl DirState {
     }
 
     fn on_tick_10ms(&mut self, cfg: &DirControl, now: tokio::time::Instant) {
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f64().min(0.1);
+        self.last_tick = now;
+
         // Advance Gilbert-Elliott Markov chain.
         if cfg.ge_enabled.load(Ordering::Relaxed) {
             if self.ge_bad {
@@ -281,8 +288,8 @@ impl DirState {
         if period > 0 && active > 0 && cross_bps > 0 && fifo_bps > 0 {
             let phase = (now.saturating_duration_since(self.start_at).as_millis() as u64) % period;
             if phase < active {
-                // 10 ms tick of cross-traffic consumes (cross_bps / fifo_bps) * 10 ms of bottleneck service time.
-                let cross_bytes = (cross_bps as f64) * 0.01 / 8.0;
+                // Elapsed tick of cross-traffic consumes (cross_bps / fifo_bps) * dt of bottleneck service time.
+                let cross_bytes = (cross_bps as f64) * dt / 8.0;
                 let ser = Duration::from_secs_f64((cross_bytes * 8.0) / fifo_bps as f64);
                 let depth = Duration::from_millis(cfg.fifo_depth_ms.load(Ordering::Relaxed).max(1));
                 let start = self.fifo_next_free.max(now);
@@ -312,15 +319,14 @@ impl DirState {
         if pol_bps > 0 && pol_bucket > 0 {
             let dt = now.saturating_duration_since(self.last_token_refill).as_secs_f64();
             self.last_token_refill = now;
-            if self.tokens == 0.0 && dt == 0.0 {
-                self.tokens = pol_bucket as f64;
-            }
-            self.tokens = (self.tokens + dt * (pol_bps as f64 / 8.0)).min(pol_bucket as f64);
-            if (n as f64) > self.tokens {
+            let cur = self.tokens.unwrap_or(pol_bucket as f64);
+            let refilled = (cur + dt * (pol_bps as f64 / 8.0)).min(pol_bucket as f64);
+            if (n as f64) > refilled {
+                self.tokens = Some(refilled);
                 cfg.telemetry.policer_drops.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            self.tokens -= n as f64;
+            self.tokens = Some(refilled - n as f64);
         }
 
         // Stage 3: Configurable bottleneck FIFO.
@@ -455,7 +461,9 @@ fn transport_with_factory(factory: Arc<dyn ControllerFactory + Send + Sync>) -> 
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
         .congestion_controller_factory(factory)
-        .datagram_send_buffer_size(2 * 1024 * 1024)
+        .mtu_discovery_config(None)
+        .datagram_send_buffer_size(4 * 1024 * 1024)
+        .max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(10)).expect("10s fits")))
         .keep_alive_interval(Duration::from_secs(1))
         .build()
 }
@@ -678,7 +686,7 @@ async fn run_net1(
             }
             let size = if i % 5 == 0 { 80_000 } else { 12_000 };
             let body = vec![(i & 0xff) as u8; size];
-            let data = ShardLayout::new(size, 1200);
+            let data = ShardLayout::new(size, MAX_DATAGRAM);
             let parity = (data.data_shards() / 8).max(2);
             let layout = data.with_parity(parity);
             let encoded = enc.encode_frame_parts_with_layout(i, &[], &body, layout);
@@ -706,10 +714,14 @@ async fn run_net1(
                 if let Some(c) = asm.push(&d, now) {
                     completed += 1;
                     goodput_bytes += c.data.len() as u64;
-                    let sec = (now.duration_since(t0).as_secs() as usize).min(dur_secs - 1);
-                    per_sec[sec] += 1;
+                    let sec = now.duration_since(t0).as_secs() as usize;
+                    if sec < dur_secs {
+                        per_sec[sec] += 1;
+                    }
                     if let Some(prev) = last_complete {
                         gaps_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                    } else {
+                        gaps_ms.push(now.duration_since(t0).as_secs_f64() * 1000.0);
                     }
                     last_complete = Some(now);
                     if completed >= total_frames {
@@ -819,7 +831,7 @@ async fn run_net2(
                 }
                 let size = if i % 6 == 0 { 84_000 } else { 18_000 };
                 let body = vec![(i & 0xff) as u8; size];
-                let layout = ShardLayout::new(size, 1200).with_parity(2);
+                let layout = ShardLayout::new(size, MAX_DATAGRAM).with_parity(2);
                 let encoded = enc.encode_frame_parts_with_layout(i, &[], &body, layout);
                 for shard in encoded.iter() {
                     if tx_vbr.send_datagram(shard.to_vec().into()).is_err() {
@@ -964,7 +976,7 @@ async fn run_net3(
             }
             let size = if i % 6 == 0 { 96_000 } else { 20_000 };
             let body = vec![(i & 0xff) as u8; size];
-            let data = ShardLayout::new(size, 1200);
+            let data = ShardLayout::new(size, MAX_DATAGRAM);
             let layout = data.with_parity((data.data_shards() / 16).max(2));
             let encoded = enc.encode_frame_parts_with_layout(i, &[], &body, layout);
             for shard in encoded.iter() {
@@ -1038,7 +1050,7 @@ async fn run_net4(
                     sleep(target - now).await;
                 }
                 let body = vec![(i & 0xff) as u8; 20_000];
-                let layout = ShardLayout::new(20_000, 1200).with_parity(2);
+                let layout = ShardLayout::new(20_000, MAX_DATAGRAM).with_parity(2);
                 let encoded = enc.encode_frame_parts_with_layout(i, &[], &body, layout);
                 for shard in encoded.iter() {
                     if tx_w.send_datagram(shard.to_vec().into()).is_err() {
@@ -1088,7 +1100,7 @@ async fn run_net4(
             }
             let size = if i % 6 == 0 { 56_000 } else { 14_000 };
             let body = vec![(i & 0xff) as u8; size];
-            let data = ShardLayout::new(size, 1200);
+            let data = ShardLayout::new(size, MAX_DATAGRAM);
             let layout = data.with_parity((data.data_shards() / 10).max(2));
             let encoded = enc.encode_frame_parts_with_layout(i, &[], &body, layout);
             for shard in encoded.iter() {

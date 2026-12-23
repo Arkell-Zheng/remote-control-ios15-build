@@ -36,6 +36,61 @@ use crate::{
     video_tx::{OutputFence, Plan, VideoTx},
 };
 
+#[cfg(windows)]
+struct HighResTimer;
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn acquire() -> Self {
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
+fn set_udp_buf_4m(sock: &UdpSocket) {
+    let val: i32 = 4 << 20;
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF, setsockopt};
+        let bytes = val.to_ne_bytes();
+        let s = SOCKET(sock.as_raw_socket() as usize);
+        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&bytes));
+        let _ = setsockopt(s, SOL_SOCKET, SO_SNDBUF, Some(&bytes));
+    }
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let ptr = (&val as *const libc::c_int).cast();
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, ptr, len);
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, ptr, len);
+    }
+}
+
+async fn pace_frame(phase_start: &mut tokio::time::Instant, step: u32) {
+    let offset = Duration::from_micros(16_667 * u64::from(step + 1));
+    let target = *phase_start + offset;
+    let now = tokio::time::Instant::now();
+    if target > now {
+        sleep_until(target).await;
+    } else {
+        *phase_start = now - offset;
+    }
+}
+
 struct XorShift64(u64);
 
 impl XorShift64 {
@@ -220,8 +275,9 @@ impl ChannelProfile {
 
 struct DirState {
     rng: XorShift64,
-    tokens: f64,
+    tokens: Option<f64>,
     last_token_refill: tokio::time::Instant,
+    last_tick: tokio::time::Instant,
     fifo_next_free: tokio::time::Instant,
     ge_bad: bool,
     last_pkt_at: tokio::time::Instant,
@@ -236,8 +292,9 @@ impl DirState {
     fn new(seed: u64, now: tokio::time::Instant) -> Self {
         Self {
             rng: XorShift64::new(seed),
-            tokens: 0.0,
+            tokens: None,
             last_token_refill: now,
+            last_tick: now,
             fifo_next_free: now,
             ge_bad: false,
             last_pkt_at: now,
@@ -250,6 +307,9 @@ impl DirState {
     }
 
     fn on_tick_10ms(&mut self, cfg: &DirControl, now: tokio::time::Instant) {
+        let dt = now.saturating_duration_since(self.last_tick).as_secs_f64().min(0.1);
+        self.last_tick = now;
+
         if cfg.ge_enabled.load(Ordering::Relaxed) {
             if self.ge_bad {
                 if self.rng.permille(cfg.ge_p_bg_pm.load(Ordering::Relaxed)) {
@@ -269,7 +329,7 @@ impl DirState {
         if period > 0 && active > 0 && cross_bps > 0 && fifo_bps > 0 {
             let phase = (now.saturating_duration_since(self.start_at).as_millis() as u64) % period;
             if phase < active {
-                let ser = Duration::from_secs_f64((cross_bps as f64 * 0.01) / fifo_bps as f64);
+                let ser = Duration::from_secs_f64((cross_bps as f64 * dt) / fifo_bps as f64);
                 let depth = Duration::from_millis(cfg.fifo_depth_ms.load(Ordering::Relaxed).max(1));
                 let start = self.fifo_next_free.max(now);
                 if start.saturating_duration_since(now) < depth {
@@ -287,15 +347,14 @@ impl DirState {
         if pol_bps > 0 && pol_bucket > 0 {
             let dt = now.saturating_duration_since(self.last_token_refill).as_secs_f64();
             self.last_token_refill = now;
-            if self.tokens == 0.0 && dt == 0.0 {
-                self.tokens = pol_bucket as f64;
-            }
-            self.tokens = (self.tokens + dt * (pol_bps as f64 / 8.0)).min(pol_bucket as f64);
-            if (n as f64) > self.tokens {
+            let cur = self.tokens.unwrap_or(pol_bucket as f64);
+            let refilled = (cur + dt * (pol_bps as f64 / 8.0)).min(pol_bucket as f64);
+            if (n as f64) > refilled {
+                self.tokens = Some(refilled);
                 cfg.telemetry.policer_drops.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            self.tokens -= n as f64;
+            self.tokens = Some(refilled - n as f64);
         }
 
         let fifo_bps = cfg.fifo_rate_bps.load(Ordering::Relaxed);
@@ -454,6 +513,8 @@ impl FullStackRig {
 
         let proxy_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let proxy_v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        set_udp_buf_4m(&proxy_v4);
+        set_udp_buf_4m(&proxy_v6);
         let addr = EndpointAddr::new(host_ep.id()).with_ip_addr(proxy_v4.local_addr().unwrap());
         let a = viewer_ep.bound_sockets()[0];
         let b = host_ep.bound_sockets()[0];
@@ -647,13 +708,25 @@ impl FullStackRig {
     }
 
     fn encode_and_submit(&self, frame_idx: u32, is_burst: bool, host_us: u32) -> bool {
+        self.encode_and_submit_with_size(frame_idx, is_burst, host_us, None)
+    }
+
+    fn encode_and_submit_with_size(
+        &self,
+        frame_idx: u32,
+        is_burst: bool,
+        host_us: u32,
+        override_payload_bytes: Option<usize>,
+    ) -> bool {
         let generation = self.output.generation();
         let Plan::Encode { chosen } = self.video_tx.plan() else {
             return false;
         };
         let key = self.want_key.swap(false, Ordering::AcqRel) || frame_idx == 0;
         let target_budget = ((u64::from(chosen) / (8 * 60)) as usize).max(512);
-        let bytes = if key {
+        let bytes = if let Some(sz) = override_payload_bytes {
+            sz
+        } else if key {
             (target_budget * 6).clamp(4_096, 220_000)
         } else if is_burst {
             (target_budget * 2).clamp(1_024, 90_000)
@@ -689,7 +762,7 @@ fn spawn_decoder(
     fq: Arc<FrameQueue>,
     rx_ev: mpsc::UnboundedSender<RxEvent>,
     stall_ms: Arc<AtomicU64>,
-) -> tokio::task::JoinHandle<Vec<(Instant, bool)>> {
+) -> tokio::task::JoinHandle<Vec<(Instant, bool, usize)>> {
     tokio::task::spawn_blocking(move || {
         let mut decoded = Vec::new();
         let mut batch = Vec::new();
@@ -700,10 +773,11 @@ fn spawn_decoder(
             }
             for f in batch.drain(..) {
                 let is_key = f.header.key;
+                let len = f.data.len();
                 if is_key {
                     let _ = rx_ev.send(RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
                 }
-                decoded.push((Instant::now(), is_key));
+                decoded.push((Instant::now(), is_key, len));
             }
         }
         decoded
@@ -717,6 +791,8 @@ fn spawn_decoder(
 #[test]
 #[ignore = "hell-tier E2E-1: 5G 8s quiet desktop -> sudden 60fps burst full closed loop"]
 fn e2e1_5g_idle_burst_closed_loop() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(45); // 90 ms base RTT
@@ -734,32 +810,36 @@ fn e2e1_5g_idle_burst_closed_loop() {
 
         // Phase 1: 3 s active 60 fps warmup.
         let mut idx = 0u32;
-        for _ in 0..180 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+        let mut p1_start = tokio::time::Instant::now();
+        for step in 0..180u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p1_start, step).await;
         }
         let pre_idle_bps = rig.video_tx.bitrate();
 
         // Phase 2: 8 s quiet desktop (1 fps static keepalive).
         for _ in 0..8 {
             sleep(Duration::from_secs(1)).await;
-            rig.encode_and_submit(idx, false, idx * 16_667);
+            rig.encode_and_submit(idx, false, 4_000);
             idx += 1;
         }
         let post_idle_bps = rig.video_tx.bitrate();
 
         // Phase 3: 6 s sudden 60 fps burst (forces IDR on first frame of burst).
         rig.want_key.store(true, Ordering::Release);
+        let pong_burst_start = rig.pong_rtts_ms.lock().unwrap().len();
         let burst_start = Instant::now();
+        let mut p3_start = tokio::time::Instant::now();
         for b in 0..360u32 {
-            rig.encode_and_submit(idx, b % 5 == 0, idx * 16_667);
+            rig.encode_and_submit(idx, b % 5 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p3_start, b).await;
         }
         sleep(Duration::from_millis(300)).await;
 
-        let mut rtts = rig.pong_rtts_ms.lock().unwrap().clone();
+        let all_rtts = rig.pong_rtts_ms.lock().unwrap().clone();
+        let mut rtts = all_rtts[pong_burst_start.min(all_rtts.len())..].to_vec();
         rtts.sort_by(|a, b| a.total_cmp(b));
         let p95_ctrl = pct(&rtts, 95);
         let nk = rig.need_key_count.load(Ordering::Relaxed);
@@ -769,7 +849,7 @@ fn e2e1_5g_idle_burst_closed_loop() {
         let decoded = dec.await.unwrap();
 
         let mut burst_fps = [0u32; 6];
-        for (at, _) in &decoded {
+        for (at, _, _) in &decoded {
             if *at >= burst_start {
                 let s = at.duration_since(burst_start).as_secs() as usize;
                 if s < 6 {
@@ -782,7 +862,7 @@ fn e2e1_5g_idle_burst_closed_loop() {
             "[E2E-1] pre_idle={:.1}Mbps post_idle={:.1}Mbps burst_fps={:?} (0fps={}) ctrl_p95={:.1}ms (pongs={}) nk={nk} kr={kr} tx_frames={} skip_pm={} | fwd={}",
             pre_idle_bps / 1e6, post_idle_bps / 1e6, burst_fps, zero_secs, p95_ctrl, rtts.len(), stats.fps, stats.skipped_pm, profile.fwd.telemetry.summary()
         );
-        assert!(rtts.len() >= 5, "E2E-1 too few control Pongs received: {}", rtts.len());
+        assert!(rtts.len() >= 36, "E2E-1 too few Phase 3 control Pongs received: {} (need >= 36)", rtts.len());
         assert_eq!(zero_secs, 0, "E2E-1 post-idle burst stalled at 0 fps: {burst_fps:?}");
         assert!(burst_fps[0] + burst_fps[1] >= 25, "E2E-1 initial burst recovery too slow: {burst_fps:?}");
         assert!(burst_fps.iter().sum::<u32>() >= 120, "E2E-1 total burst decoded frames too low: {burst_fps:?}");
@@ -797,6 +877,8 @@ fn e2e1_5g_idle_burst_closed_loop() {
 #[test]
 #[ignore = "hell-tier E2E-2: cascaded policer + 800ms bufferbloat + cross-traffic closed loop"]
 fn e2e2_bufferbloat_and_policer_standing_queue() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(30); // 60 ms RTT
@@ -809,9 +891,10 @@ fn e2e2_bufferbloat_and_policer_standing_queue() {
         let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
 
         let t0 = Instant::now();
+        let mut phase_start = tokio::time::Instant::now();
         for idx in 0..600u32 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
-            sleep(Duration::from_millis(16)).await;
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            pace_frame(&mut phase_start, idx).await;
         }
         sleep(Duration::from_millis(250)).await;
 
@@ -822,14 +905,15 @@ fn e2e2_bufferbloat_and_policer_standing_queue() {
         let nk = rig.need_key_count.load(Ordering::Relaxed);
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
-        let total_decoded = decoded.iter().filter(|(at, _)| *at >= t0).count();
+        let total_decoded = decoded.iter().filter(|(at, _, _)| *at >= t0).count();
 
         eprintln!(
-            "[E2E-2] decoded={total_decoded}/600 ctrl_p95={p95_ctrl:.1}ms max_q={max_q}ms need_keys={nk} | fwd={}",
+            "[E2E-2] decoded={total_decoded}/600 ctrl_p95={p95_ctrl:.1}ms (pongs={}) max_q={max_q}ms need_keys={nk} | fwd={}",
+            rtts.len(),
             profile.fwd.telemetry.summary()
         );
         assert!(total_decoded >= 220, "E2E-2 decoded too few frames: {total_decoded}/600");
-        assert!(rtts.len() >= 5, "E2E-2 too few control Pongs received: {}", rtts.len());
+        assert!(rtts.len() >= 60, "E2E-2 too few control Pongs received: {} (need >= 60)", rtts.len());
         assert!(p95_ctrl <= 450.0, "E2E-2 control-plane Pong starved: p95={p95_ctrl:.1}ms");
         assert!(max_q < 400, "E2E-2 bufferbloat queue too deep: {max_q}ms");
     });
@@ -842,6 +926,8 @@ fn e2e2_bufferbloat_and_policer_standing_queue() {
 #[test]
 #[ignore = "hell-tier E2E-3: mid-stream RTT shifts under GE loss and reordering"]
 fn e2e3_rtt_shift_continuity_under_loss() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(20); // 40 ms RTT
@@ -854,6 +940,7 @@ fn e2e3_rtt_shift_continuity_under_loss() {
         let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
 
         let t0 = Instant::now();
+        let mut phase_start = tokio::time::Instant::now();
         for idx in 0..480u32 {
             // Trigger 2 mid-stream RTT shifts (at 2.5s and 5.0s).
             if idx == 150 {
@@ -861,8 +948,8 @@ fn e2e3_rtt_shift_continuity_under_loss() {
             } else if idx == 300 {
                 profile.set_both_delay_ms(25); // shift back to 50 ms RTT
             }
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
-            sleep(Duration::from_millis(16)).await;
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            pace_frame(&mut phase_start, idx).await;
         }
         sleep(Duration::from_millis(300)).await;
 
@@ -872,7 +959,7 @@ fn e2e3_rtt_shift_continuity_under_loss() {
         let decoded = dec.await.unwrap();
 
         let mut per_sec = [0u32; 8];
-        for (at, _) in &decoded {
+        for (at, _, _) in &decoded {
             let s = at.duration_since(t0).as_secs() as usize;
             if s < 8 {
                 per_sec[s] += 1;
@@ -896,6 +983,8 @@ fn e2e3_rtt_shift_continuity_under_loss() {
 #[test]
 #[ignore = "hell-tier E2E-4: decoder stall -> FrameQueue overflow -> STREAM_KEYFRAME -> KeyReady recovery"]
 fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(40); // 80 ms RTT
@@ -907,13 +996,14 @@ fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
         let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall.clone());
 
         let t0 = Instant::now();
+        let mut phase_start = tokio::time::Instant::now();
         for idx in 0..420u32 {
             // Inject two 450 ms decoder freezes to overflow the 8-frame FrameQueue twice.
             if idx == 120 || idx == 260 {
                 stall.store(450, Ordering::Release);
             }
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
-            sleep(Duration::from_millis(16)).await;
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            pace_frame(&mut phase_start, idx).await;
         }
         sleep(Duration::from_millis(300)).await;
 
@@ -921,7 +1011,13 @@ fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
         let kr = rig.key_ready_count.load(Ordering::Relaxed);
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
-        let last_2s = decoded.iter().filter(|(at, _)| at.duration_since(t0) >= Duration::from_secs(5)).count();
+        let last_2s = decoded
+            .iter()
+            .filter(|(at, _, _)| {
+                let d = at.duration_since(t0);
+                d >= Duration::from_secs(5) && d < Duration::from_secs(7)
+            })
+            .count();
 
         eprintln!(
             "[E2E-4] total_decoded={} last_2s={last_2s} need_keys={nk} key_readies={kr}",
@@ -940,6 +1036,8 @@ fn e2e4_slow_decoder_backpressure_and_needkey_recovery() {
 #[test]
 #[ignore = "hell-tier E2E-5: 2.0s + 3.2s blackouts + permanent +75ms RTT shift full closed loop"]
 fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(10); // 20 ms RTT
@@ -951,15 +1049,21 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
 
         let mut idx = 0u32;
         // 0..3s: Warm 20 ms / 25 Mbps.
-        for _ in 0..180 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+        let mut p1_start = tokio::time::Instant::now();
+        for step in 0..180u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p1_start, step).await;
         }
 
-        // 2.0 s total blackout -> permanent shift to 96 ms RTT / 14 Mbps + 2% GE loss.
+        // 2.0 s total blackout (keep submitting frames) -> permanent shift to 96 ms RTT / 14 Mbps + 2% GE loss.
         profile.blackout_both.store(true, Ordering::Relaxed);
-        sleep(Duration::from_secs(2)).await;
+        let mut bo1_start = tokio::time::Instant::now();
+        for step in 0..120u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            idx += 1;
+            pace_frame(&mut bo1_start, step).await;
+        }
         profile.set_both_delay_ms(48);
         profile.fwd.set_fifo(14_000_000, 250);
         profile.fwd.set_ge(10, 150, 5, 60);
@@ -967,25 +1071,32 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
 
         // Run 11 s so the permanent RTT shift steady-state window spans past BBRv3's 10 s MIN_RTT_FILTER_LEN.
         let phase2_start = Instant::now();
-        for _ in 0..660 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+        let mut p2_start = tokio::time::Instant::now();
+        for step in 0..660u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p2_start, step).await;
         }
 
-        // 3.2 s Persistent Congestion blackout -> recover 45 ms / 20 Mbps.
+        // 3.2 s Persistent Congestion blackout (keep submitting frames) -> recover 45 ms / 20 Mbps.
         profile.blackout_both.store(true, Ordering::Relaxed);
-        sleep(Duration::from_millis(3200)).await;
+        let mut bo2_start = tokio::time::Instant::now();
+        for step in 0..192u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            idx += 1;
+            pace_frame(&mut bo2_start, step).await;
+        }
         profile.set_both_delay_ms(22);
         profile.fwd.set_fifo(20_000_000, 250);
         profile.fwd.set_ge(10, 10, 0, 1000);
         profile.blackout_both.store(false, Ordering::Relaxed);
 
         let phase3_start = Instant::now();
-        for _ in 0..240 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+        let mut p3_start = tokio::time::Instant::now();
+        for step in 0..240u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p3_start, step).await;
         }
         sleep(Duration::from_millis(300)).await;
 
@@ -996,7 +1107,7 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
 
         let mut p2_fps = [0u32; 11];
         let mut p3_fps = [0u32; 4];
-        for (at, _) in &decoded {
+        for (at, _, _) in &decoded {
             if *at >= phase3_start {
                 let s = at.duration_since(phase3_start).as_secs() as usize;
                 if s < 4 { p3_fps[s] += 1; }
@@ -1024,6 +1135,8 @@ fn e2e5_long_blackout_and_permanent_rtt_shift_e2e() {
 #[test]
 #[ignore = "hell-tier E2E-6: quiet idle BBR app_limited retention + 10 Mbps utilization ramp-up"]
 fn e2e6_quiet_idle_rampup_and_utilization() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(20); // 40 ms RTT (cellular relay baseline)
@@ -1035,28 +1148,30 @@ fn e2e6_quiet_idle_rampup_and_utilization() {
 
         let mut idx = 0u32;
         // Phase 1: 3 s active 60 fps warmup to establish ~10 Mbps BBR estimate.
-        for _ in 0..180 {
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
+        let mut p1_start = tokio::time::Instant::now();
+        for step in 0..180u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p1_start, step).await;
         }
         let pre_idle_bps = rig.video_tx.bitrate();
 
         // Phase 2: 10 s quiet desktop (1 fps static keepalive) — BBRv3 must stay app_limited and not decay to 0.2 Mbps.
         for _ in 0..10 {
             sleep(Duration::from_secs(1)).await;
-            rig.encode_and_submit(idx, false, idx * 16_667);
+            rig.encode_and_submit(idx, false, 4_000);
             idx += 1;
         }
         let post_idle_bps = rig.video_tx.bitrate();
 
-        // Phase 3: 8 s high-motion 60 fps burst — must reach healthy utilization (>= 6 Mbps on 10 Mbps link) with 0 zero-fps seconds.
+        // Phase 3: 8 s high-motion 60 fps burst — must reach healthy delivered throughput (>= 6 Mbps on 10 Mbps link) with 0 zero-fps seconds.
         rig.want_key.store(true, Ordering::Release);
         let burst_start = Instant::now();
+        let mut p3_start = tokio::time::Instant::now();
         for b in 0..480u32 {
-            rig.encode_and_submit(idx, b % 4 == 0, idx * 16_667);
+            rig.encode_and_submit(idx, b % 4 == 0, 4_000);
             idx += 1;
-            sleep(Duration::from_millis(16)).await;
+            pace_frame(&mut p3_start, b).await;
         }
         let end_bps = rig.video_tx.bitrate();
         sleep(Duration::from_millis(300)).await;
@@ -1064,17 +1179,20 @@ fn e2e6_quiet_idle_rampup_and_utilization() {
         rig.shutdown().await;
         let decoded = dec.await.unwrap();
         let mut burst_fps = [0u32; 8];
-        for (at, _) in &decoded {
+        let mut burst_bytes = 0u64;
+        for (at, _, len) in &decoded {
             if *at >= burst_start {
                 let s = at.duration_since(burst_start).as_secs() as usize;
                 if s < 8 {
                     burst_fps[s] += 1;
+                    burst_bytes += *len as u64;
                 }
             }
         }
+        let delivered_mbps = (burst_bytes as f64 * 8.0) / (8.0 * 1_000_000.0);
         let zero_secs = burst_fps.iter().filter(|&&f| f == 0).count();
         eprintln!(
-            "[E2E-6] pre_idle={:.2}Mbps post_idle={:.2}Mbps end={:.2}Mbps burst_fps={burst_fps:?} (0fps={zero_secs}) | fwd={}",
+            "[E2E-6] pre_idle={:.2}Mbps post_idle={:.2}Mbps delivered={delivered_mbps:.2}Mbps end_rate={:.2}Mbps burst_fps={burst_fps:?} (0fps={zero_secs}) | fwd={}",
             pre_idle_bps / 1e6,
             post_idle_bps / 1e6,
             end_bps / 1e6,
@@ -1087,9 +1205,8 @@ fn e2e6_quiet_idle_rampup_and_utilization() {
             post_idle_bps / 1e6
         );
         assert!(
-            end_bps >= 6_000_000.0,
-            "E2E-6 high-motion utilization too low on 10 Mbps link: end={:.2}Mbps",
-            end_bps / 1e6
+            delivered_mbps >= 6.0,
+            "E2E-6 high-motion delivered throughput too low on 10 Mbps link: delivered={delivered_mbps:.2}Mbps"
         );
         assert_eq!(zero_secs, 0, "E2E-6 had 0-fps second during ramp-up: {burst_fps:?}");
     });
@@ -1102,24 +1219,26 @@ fn e2e6_quiet_idle_rampup_and_utilization() {
 #[test]
 #[ignore = "hell-tier E2E-7: 2 Mbps unbuffered policer safety gate"]
 fn e2e7_2mbps_unbuffered_policer_safety() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let profile = ChannelProfile::new(20); // 40 ms RTT
         profile.fwd.set_policer(2_000_000, 12 * 1024);
-        profile.fwd.set_fifo(2_000_000, 120);
 
         let rig = FullStackRig::start(profile.clone(), 2026, 60, 15_000_000.0).await;
         let stall = Arc::new(AtomicU64::new(0));
         let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
 
         let t0 = Instant::now();
+        let mut phase_start = tokio::time::Instant::now();
         let mut steady_start = 0usize;
         for idx in 0..480u32 {
             if idx == 120 {
                 steady_start = rig.pong_rtts_ms.lock().unwrap().len();
             }
-            rig.encode_and_submit(idx, idx % 6 == 0, idx * 16_667);
-            sleep(Duration::from_millis(16)).await;
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            pace_frame(&mut phase_start, idx).await;
         }
         let end_bps = rig.video_tx.bitrate();
         sleep(Duration::from_millis(250)).await;
@@ -1136,7 +1255,7 @@ fn e2e7_2mbps_unbuffered_policer_safety() {
         let decoded = dec.await.unwrap();
 
         let mut per_sec = [0u32; 8];
-        for (at, _) in &decoded {
+        for (at, _, _) in &decoded {
             let s = at.duration_since(t0).as_secs() as usize;
             if s < 8 {
                 per_sec[s] += 1;
@@ -1150,10 +1269,82 @@ fn e2e7_2mbps_unbuffered_policer_safety() {
             cold_rtts.len(),
             profile.fwd.telemetry.summary()
         );
-        assert!(steady_rtts.len() >= 5, "E2E-7 too few steady control Pongs: {}", steady_rtts.len());
+        assert!(steady_rtts.len() >= 36, "E2E-7 too few steady control Pongs: {} (need >= 36)", steady_rtts.len());
         assert!(p50_ctrl <= 120.0, "E2E-7 steady control-plane Pong p50 too high under 2 Mbps policer: {p50_ctrl:.1}ms");
         assert!(p95_ctrl <= 350.0, "E2E-7 steady control-plane Pong p95 too high under 2 Mbps policer: {p95_ctrl:.1}ms");
         assert_eq!(steady_zero_secs, 0, "E2E-7 had 0-fps second under 2 Mbps policer: {per_sec:?}");
         assert!(decoded.len() >= 120, "E2E-7 too few frames decoded: {}", decoded.len());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// E2E-8: Mega-Frame Overshoot Regression (500-750 KB non-keyframe on 15 Mbps)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "hell-tier E2E-8: sustained 500-750 KB non-keyframe overshoot on 15 Mbps / 45 ms RTT FIFO"]
+fn e2e8_megaframe_overshoot_regression() {
+    #[cfg(windows)]
+    let _timer = HighResTimer::acquire();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let profile = ChannelProfile::new(22); // ~44 ms RTT
+        profile.fwd.set_fifo(15_000_000, 250);
+
+        let rig = FullStackRig::start(profile.clone(), 2026, 60, 15_000_000.0).await;
+        let stall = Arc::new(AtomicU64::new(0));
+        let dec = spawn_decoder(rig.frame_queue.clone(), rig.rx_event_tx.clone(), stall);
+
+        // Phase 1: 2 s normal warmup.
+        let mut idx = 0u32;
+        let mut p1_start = tokio::time::Instant::now();
+        for step in 0..120u32 {
+            rig.encode_and_submit(idx, idx % 6 == 0, 4_000);
+            idx += 1;
+            pace_frame(&mut p1_start, step).await;
+        }
+        // Reset per-second tx stats before Phase 2.
+        let _ = rig.video_tx.take_stats();
+
+        // Phase 2: 8 s sustained 500-750 KB non-keyframe overshoot.
+        let pong_p2_start = rig.pong_rtts_ms.lock().unwrap().len();
+        let p2_wall = Instant::now();
+        let mut p2_start = tokio::time::Instant::now();
+        for b in 0..480u32 {
+            let sz = 500_000 + ((b as usize * 50_000) % 250_001);
+            rig.encode_and_submit_with_size(idx, false, 4_000, Some(sz));
+            idx += 1;
+            pace_frame(&mut p2_start, b).await;
+        }
+        sleep(Duration::from_millis(300)).await;
+
+        let all_rtts = rig.pong_rtts_ms.lock().unwrap().clone();
+        let mut p2_rtts = all_rtts[pong_p2_start.min(all_rtts.len())..].to_vec();
+        p2_rtts.sort_by(|a, b| a.total_cmp(b));
+        let p95_ctrl = pct(&p2_rtts, 95);
+        let max_q = profile.fwd.telemetry.max_queue_ms.load(Ordering::Relaxed);
+        let stats = rig.video_tx.take_stats();
+        rig.shutdown().await;
+        let decoded = dec.await.unwrap();
+
+        let mut p2_fps = [0u32; 8];
+        for (at, _, _) in &decoded {
+            if *at >= p2_wall {
+                let s = at.duration_since(p2_wall).as_secs() as usize;
+                if s < 8 {
+                    p2_fps[s] += 1;
+                }
+            }
+        }
+        let zero_secs = p2_fps.iter().filter(|&&f| f == 0).count();
+        eprintln!(
+            "[E2E-8] p2_fps={p2_fps:?} (0fps={zero_secs}) max_q={max_q}ms skipped_pm={} p2_ctrl_p95={p95_ctrl:.1}ms (pongs={}) | fwd={}",
+            stats.skipped_pm,
+            p2_rtts.len(),
+            profile.fwd.telemetry.summary()
+        );
+        assert!(p2_rtts.len() >= 48, "E2E-8 too few Phase 2 control Pongs: {} (need >= 48)", p2_rtts.len());
+        assert!(p95_ctrl <= 1000.0, "E2E-8 control-plane Pong p95 starved: {p95_ctrl:.1}ms");
+        assert!(p2_fps.iter().sum::<u32>() >= 16, "E2E-8 mega-frame overshoot wedged video delivery: {p2_fps:?}");
     });
 }

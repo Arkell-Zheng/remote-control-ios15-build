@@ -457,6 +457,10 @@ impl PendingStreamsQueue {
         });
     }
 
+    fn peek(&self) -> Option<&PendingStream> {
+        self.next.as_ref().or_else(|| self.streams.peek())
+    }
+
     fn pop(&mut self) -> Option<PendingStream> {
         self.next.take().or_else(|| self.streams.pop())
     }

@@ -6522,6 +6522,15 @@ impl Connection {
             builder.write_frame(frame, stats);
         }
 
+        // High-priority STREAM (priority > 0) before DATAGRAM to prevent control-plane starvation
+        if !scheduling_info.is_abandoned
+            && scheduling_info.may_send_data
+            && space_id == SpaceId::Data
+        {
+            self.streams
+                .write_stream_frames(builder, self.config.send_fairness, Some(1), stats);
+        }
+
         // DATAGRAM
         let mut sent_datagrams = false;
         while !scheduling_info.is_abandoned
@@ -6586,7 +6595,7 @@ impl Connection {
             && space_id == SpaceId::Data
         {
             self.streams
-                .write_stream_frames(builder, self.config.send_fairness, stats);
+                .write_stream_frames(builder, self.config.send_fairness, None, stats);
         }
     }
 
