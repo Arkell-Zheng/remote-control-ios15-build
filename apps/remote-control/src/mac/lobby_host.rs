@@ -323,7 +323,7 @@ fn fs_bg(in: BgVsOut) -> @location(0) vec4<f32> {
             } else {
                 let out_a = mix_a + base_a * (1.0 - mix_a);
                 rgb = (g * mix_a + u.base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
-                a = min(max(0.40, base_a + 0.18), min(0.80, out_a));
+                a = min(max(0.40, base_a + 0.18), min(max(0.80, base_a), out_a));
             }
         }
     }

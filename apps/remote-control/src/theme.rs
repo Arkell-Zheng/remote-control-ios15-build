@@ -336,7 +336,7 @@ impl ThemeAxes {
 /// `100` = ultra-clear glass) onto Windows Acrylic `base_alpha`.
 pub fn glass_base_alpha(default_alpha: f32, translucency: u8) -> f32 {
     let t = (translucency.min(100) as f32) / 100.0;
-    let dense = (default_alpha + 0.42).min(0.82);
+    let dense = 1.0_f32;
     let clear = (default_alpha * 0.18).max(0.04);
     if t <= 0.5 {
         dense + (default_alpha - dense) * (t * 2.0)
@@ -350,7 +350,7 @@ pub fn glass_base_alpha(default_alpha: f32, translucency: u8) -> f32 {
 pub fn macos_glass_base_alpha(default_alpha: f32, translucency: u8) -> f32 {
     let t = (translucency.min(100) as f32) / 100.0;
     let mid = (default_alpha * 0.52).min(0.20);
-    let dense = (mid + 0.42).min(0.66);
+    let dense = 1.0_f32;
     let clear = (mid * 0.15).max(0.02);
     if t <= 0.5 {
         dense + (mid - dense) * (t * 2.0)
@@ -782,14 +782,16 @@ mod tests {
             let win_100 = glass_base_alpha(base, 100);
             assert!((win_50 - base).abs() < 1e-6);
             assert!(win_0 > win_50 && win_50 > win_100);
-            assert!((0.04..=0.82).contains(&win_100) && (0.04..=0.82).contains(&win_0));
+            assert!((win_0 - 1.0).abs() < 1e-6);
+            assert!((0.04..=1.0).contains(&win_100));
 
             let mac_0 = macos_glass_base_alpha(base, 0);
             let mac_50 = macos_glass_base_alpha(base, 50);
             let mac_100 = macos_glass_base_alpha(base, 100);
             assert!((mac_50 - (base * 0.52).min(0.20)).abs() < 1e-6);
             assert!(mac_0 > mac_50 && mac_50 > mac_100);
-            assert!((0.02..=0.66).contains(&mac_100) && (0.02..=0.66).contains(&mac_0));
+            assert!((mac_0 - 1.0).abs() < 1e-6);
+            assert!((0.02..=1.0).contains(&mac_100));
         }
 
         assert!((glass_glow_scale(50) - 1.0).abs() < 1e-6);

@@ -23,7 +23,10 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use winit::window::Window;
 
 const BMS_UUID: &str = "blur-my-shell@aunetx";
+const BMS_ROOT_SCHEMA: &str = "org.gnome.shell.extensions.blur-my-shell";
 const BMS_APPS_SCHEMA: &str = "org.gnome.shell.extensions.blur-my-shell.applications";
+const BMS_RC_GLASS_PIPELINE: &str = "pipeline_rc_glass";
+const BMS_RC_GLASS_PIPELINE_ENTRY: &str = "'pipeline_rc_glass': {'name': <'RC Glass'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_rc_glass_blur'>, 'params': <{'unscaled_radius': <100>, 'brightness': <1>}>}>]>}";
 const APP_WM_CLASS: &str = "remote-control";
 
 static COMPOSITOR_BLUR_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -600,18 +603,43 @@ fn set_app_blur(enabled: bool) -> Result<BlurMyShellStatus> {
     if let Some(value) = updated_app_list(&raw, enabled != (key == "blacklist"))? {
         gsettings_set(schema_dir.as_deref(), BMS_APPS_SCHEMA, key, &value)?;
     }
-    if enabled
-        && gsettings_get(schema_dir.as_deref(), BMS_APPS_SCHEMA, "pipeline-light")
-            .as_deref()
-            .map(str::trim)
-            == Some("'pipeline_default_light'")
-    {
-        let _ = gsettings_set(
-            schema_dir.as_deref(),
-            BMS_APPS_SCHEMA,
-            "pipeline-light",
-            "'pipeline_backdrop'",
-        );
+    if enabled {
+        let has_rc_glass = gsettings_get(schema_dir.as_deref(), BMS_ROOT_SCHEMA, "pipelines")
+            .is_some_and(|raw| match ensure_rc_glass_pipeline(&raw) {
+                Ok(Some(updated)) => {
+                    gsettings_set(schema_dir.as_deref(), BMS_ROOT_SCHEMA, "pipelines", &updated)
+                        .is_ok()
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            });
+        if has_rc_glass {
+            if matches!(
+                gsettings_get(schema_dir.as_deref(), BMS_APPS_SCHEMA, "pipeline-light")
+                    .as_deref()
+                    .map(str::trim),
+                Some("'pipeline_default_light'" | "'pipeline_backdrop'")
+            ) {
+                let _ = gsettings_set(
+                    schema_dir.as_deref(),
+                    BMS_APPS_SCHEMA,
+                    "pipeline-light",
+                    &format!("'{BMS_RC_GLASS_PIPELINE}'"),
+                );
+            }
+            if gsettings_get(schema_dir.as_deref(), BMS_APPS_SCHEMA, "pipeline-dark")
+                .as_deref()
+                .map(str::trim)
+                == Some("'pipeline_default'")
+            {
+                let _ = gsettings_set(
+                    schema_dir.as_deref(),
+                    BMS_APPS_SCHEMA,
+                    "pipeline-dark",
+                    &format!("'{BMS_RC_GLASS_PIPELINE}'"),
+                );
+            }
+        }
     }
     Ok(probe_blur_my_shell())
 }
@@ -696,6 +724,66 @@ fn updated_app_list(raw: &str, listed: bool) -> Result<Option<String>> {
     Ok(Some(format!("[{}]", entries.join(", "))))
 }
 
+fn ensure_rc_glass_pipeline(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix("@a{sa{sv}} ").unwrap_or(trimmed);
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .context("expected a GSettings pipelines dict")?
+        .trim();
+    if has_gvariant_dict_key(inner, BMS_RC_GLASS_PIPELINE) {
+        return Ok(None);
+    }
+    if inner.is_empty() {
+        Ok(Some(format!("{{{BMS_RC_GLASS_PIPELINE_ENTRY}}}")))
+    } else {
+        Ok(Some(format!("{{{inner}, {BMS_RC_GLASS_PIPELINE_ENTRY}}}")))
+    }
+}
+
+fn has_gvariant_dict_key(inner: &str, key: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut key_start = Some(0usize);
+
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                if let Some(start) = key_start.take() {
+                    let candidate = inner[start..idx].trim();
+                    let unquoted = candidate
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .or_else(|| candidate.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+                    if unquoted == Some(key) {
+                        return true;
+                    }
+                }
+            }
+            ',' if depth == 0 => key_start = Some(idx + ch.len_utf8()),
+            _ => {}
+        }
+    }
+    false
+}
+
 // Keep GVariant string literals intact: another app's class can contain a comma or a quote.
 fn parse_gsettings_str_list(raw: &str) -> Result<Vec<&str>> {
     let raw = raw.trim().strip_prefix("@as ").unwrap_or(raw.trim());
@@ -736,6 +824,31 @@ mod tests {
         let others = r#"['A,B', "Sam's app", 'a\\b', "'remote-control'"]"#;
         let added = updated_app_list(others, true).unwrap().unwrap();
         assert_eq!(updated_app_list(&added, false).unwrap().as_deref(), Some(others));
+    }
+
+    #[test]
+    fn ensure_rc_glass_pipeline_preserves_existing() {
+        let expected_empty = format!("{{{BMS_RC_GLASS_PIPELINE_ENTRY}}}");
+        assert_eq!(
+            ensure_rc_glass_pipeline("@a{sa{sv}} {}").unwrap().as_deref(),
+            Some(expected_empty.as_str())
+        );
+        assert_eq!(
+            ensure_rc_glass_pipeline("{}").unwrap().as_deref(),
+            Some(expected_empty.as_str())
+        );
+
+        let default = "{'pipeline_default': {'name': <'Default'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'effect_0'>, 'params': <{'unscaled_radius': <30>, 'brightness': <0.6>}>}>]>}}";
+        let inserted = ensure_rc_glass_pipeline(default).unwrap().unwrap();
+        assert!(inserted.starts_with("{'pipeline_default': "));
+        assert!(inserted.contains(BMS_RC_GLASS_PIPELINE_ENTRY));
+        assert_eq!(ensure_rc_glass_pipeline(&inserted).unwrap(), None);
+
+        let custom = "{'pipeline_rc_glass': {'name': <'Custom'>, 'effects': <[<{'type': <'dual_kawase_blur'>, 'id': <'custom'>, 'params': <{'unscaled_radius': <60>, 'brightness': <1>}>}>]>}}";
+        assert_eq!(ensure_rc_glass_pipeline(custom).unwrap(), None);
+
+        let nested_name = "{'pipeline_other': {'name': <'pipeline_rc_glass'>, 'effects': <[]>}}";
+        assert!(ensure_rc_glass_pipeline(nested_name).unwrap().is_some());
     }
 
     #[test]

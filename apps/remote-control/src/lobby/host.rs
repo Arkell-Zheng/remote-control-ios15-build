@@ -700,7 +700,7 @@ float4 ps_bg(BgVsOut i) : SV_Target {
             } else {
                 float out_a = mix_a + base_a * (1.0 - mix_a);
                 rgb = (g * mix_a + base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
-                a = min(max(0.68, base_a + 0.10), min(0.90, out_a));
+                a = min(max(0.68, base_a + 0.10), min(max(0.90, base_a), out_a));
             }
         }
     }
