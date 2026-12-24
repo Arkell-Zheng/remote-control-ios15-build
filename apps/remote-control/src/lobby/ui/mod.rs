@@ -1256,9 +1256,9 @@ impl App {
         self.b.act(&format!("set-group\t{id}\t{target}"));
         let msg = if target.is_empty() {
             if is_en() {
-                format!("Moved \"{}\" back to Main", d.name)
+                format!("Moved \"{}\" back to Home", d.name)
             } else {
-                format!("已将「{}」移回「常用」", d.name)
+                format!("已将「{}」移回「主页」", d.name)
             }
         } else if is_en() {
             format!("Moved \"{}\" to \"{target}\"", d.name)
@@ -1306,9 +1306,9 @@ impl App {
         self.b.act(&format!("rename-group\t{group}\t"));
         let msg = if cnt > 0 {
             if is_en() {
-                format!("Deleted \"{group}\" ({cnt} devices moved to Main)")
+                format!("Deleted \"{group}\" ({cnt} devices moved to Home)")
             } else {
-                format!("已解散分组「{group}」（{cnt} 台设备已移回「常用」）")
+                format!("已解散分组「{group}」（{cnt} 台设备已移回「主页」）")
             }
         } else if is_en() {
             format!("Deleted empty group \"{group}\"")

@@ -920,6 +920,41 @@ pub(super) fn mobile_uncontrollable_msg(form: u8) -> &'static str {
 }
 
 
+fn paint_home_icon(p: &egui::Painter, center: Pos2, color: Color32, active: bool) {
+    let cx = center.x;
+    let cy = center.y;
+    let stroke = Stroke::new(if active { 1.6 } else { 1.45 }, color);
+    // Roof
+    p.add(egui::epaint::PathShape::line(
+        vec![
+            pos2(cx - 5.8, cy - 0.5),
+            pos2(cx, cy - 5.4),
+            pos2(cx + 5.8, cy - 0.5),
+        ],
+        stroke,
+    ));
+    // Walls & base
+    p.add(egui::epaint::PathShape::line(
+        vec![
+            pos2(cx - 4.2, cy - 1.5),
+            pos2(cx - 4.2, cy + 5.0),
+            pos2(cx + 4.2, cy + 5.0),
+            pos2(cx + 4.2, cy - 1.5),
+        ],
+        stroke,
+    ));
+    // Minimal door
+    p.add(egui::epaint::PathShape::line(
+        vec![
+            pos2(cx - 1.4, cy + 5.0),
+            pos2(cx - 1.4, cy + 1.6),
+            pos2(cx + 1.4, cy + 1.6),
+            pos2(cx + 1.4, cy + 5.0),
+        ],
+        Stroke::new(1.3, color),
+    ));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PillEditOutcome {
     None,
@@ -1113,7 +1148,7 @@ impl App {
         }
     }
 
-    /// Top single-line Liquid Glass capsules for device groups: `常用` + up to 5 custom groups
+    /// Top single-line Liquid Glass capsules for device groups: Home icon + up to 5 custom groups
     /// + optional `更多 ▾` overflow + `+` create button.
     fn dev_pills_bar(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         const PILL_H: f32 = 30.0;
@@ -1180,13 +1215,11 @@ impl App {
         let drop_clip = ui.clip_rect();
         let ptr_in = |r: Rect| drop_ptr.is_some_and(|pt| drop_clip.intersect(r).contains(pt));
 
-        // 1. 「常用」 Liquid Glass capsule (default view: ungrouped devices).
+        // 1. Home icon Liquid Glass circle (default view: ungrouped devices).
         {
-            let label = tr("常用", "Main");
+            let label = tr("主页", "Home");
             let on = self.active_group.is_none();
-            let f = if on { bold(12.5) } else { font(12.5) };
-            let pw = (ui.painter().layout_no_wrap(label.to_string(), f.clone(), c.text).size().x + 26.0).ceil();
-            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
+            let rect = Rect::from_min_size(pos2(x, y), vec2(PILL_H, PILL_H));
             let id = Id::new("dev-pill-main");
             let r = ui.interact(rect, id, Sense::click());
             r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, label));
@@ -1205,17 +1238,17 @@ impl App {
             } else {
                 c.text2.lerp_to_gamma(c.text, ht)
             };
-            let g = p.layout_no_wrap(label.to_string(), f, fg);
-            p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0), g, fg);
+            paint_home_icon(p, rect.center(), fg, on || drop_hot);
 
+            let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
             if drop_hot && !ctx.input(|i| i.pointer.primary_down())
                 && let Some((drag_id, _)) = self.dragging_dev.clone()
             {
                 drop_assign = Some((drag_id, String::new()));
-            } else if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            } else if r.clicked() {
                 select_group = Some(None);
             }
-            x += pw + PILL_GAP;
+            x += PILL_H + PILL_GAP;
         }
 
         // 2. Visible custom group Liquid Glass capsules (up to 5).
@@ -2238,8 +2271,8 @@ impl App {
             ic::FOLDER,
             tr("此分组暂无设备", "No devices in this group"),
             tr(
-                "可从「常用」拖拽设备到上方分组标签，或通过设备菜单移入。",
-                "Drag any saved device from Main onto a group pill above, or use the device menu.",
+                "可从「主页」拖拽设备到上方分组标签，或通过设备菜单移入。",
+                "Drag any saved device from Home onto a group pill above, or use the device menu.",
             ),
         );
     }
@@ -2248,7 +2281,7 @@ impl App {
         self.dev_placeholder_card(
             ui,
             ic::DEVICES,
-            tr("常用列表暂无设备", "No devices in Main"),
+            tr("主页暂无设备", "No devices in Home"),
             tr(
                 "已保存设备均已归入分组，可切换上方分组标签查看。",
                 "All saved devices are organized into groups above.",

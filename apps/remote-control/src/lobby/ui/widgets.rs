@@ -1773,7 +1773,7 @@ pub(super) fn menu_group_picker(
             cp.rect_filled(row_rect, row_r, menu_hover_fill().gamma_multiply(r_ht * open_t));
         }
         let col = c.text2.lerp_to_gamma(c.text, r_ht).gamma_multiply(open_t);
-        cp.text(pos2(row_rect.left() + 10.0, row_rect.center().y), Align2::LEFT_CENTER, tr("移回常用", "Move to Main"), font(12.5), col);
+        cp.text(pos2(row_rect.left() + 10.0, row_rect.center().y), Align2::LEFT_CENTER, tr("移回主页", "Move to Home"), font(12.5), col);
         if open_t > 0.5 && rr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             ui.ctx().data_mut(|m| m.insert_temp(sub_id, false));
             action = Some(GroupMenuAction::Remove);
