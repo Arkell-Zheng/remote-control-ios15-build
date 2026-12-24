@@ -81,7 +81,7 @@ pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32)
                 .collect(),
         ),
         (
-            tr("码率", "Bitrate"),
+            tr("码率上限", "Max bitrate"),
             quality::BITRATES
                 .iter()
                 .map(|&v| (Chip::Mbps(v), if v == 0 { auto.into() } else { format!("{v}M") }))

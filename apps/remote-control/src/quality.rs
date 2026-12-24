@@ -82,7 +82,7 @@ impl Res {
 /// The menu's chips, in order (0 = Auto).
 pub const RESOLUTIONS: [Res; 5] = [Res::Auto, Res::Native, Res::Short(1440), Res::Short(1080), Res::Short(720)];
 pub const FRAME_RATES: [u8; 5] = [0, 30, 60, 120, 144];
-pub const BITRATES: [u16; 6] = [0, 5, 10, 20, 40, 80];
+pub const BITRATES: [u16; 7] = [0, 2, 5, 10, 20, 40, 80];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
 const AUTO_FPS_MAX: u8 = 144;

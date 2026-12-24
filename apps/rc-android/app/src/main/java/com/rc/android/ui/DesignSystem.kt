@@ -1214,14 +1214,6 @@ val QualityFpsPresets = listOf(
     144 to "144",
 )
 
-val QualityMbpsPresets = listOf(
-    0 to "自动",
-    10 to "10M",
-    20 to "20M",
-    40 to "40M",
-    80 to "80M",
-)
-
 /** Text colors used on dark floating surfaces (popovers, capsule, key bar). */
 object RcInk {
     val primary = Color(0xFFF5F5F7)

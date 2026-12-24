@@ -89,6 +89,14 @@ class UserPrefsMemoryTest {
     }
 
     @Test
+    fun bitrateCapPresetsSurvivePreferenceLoading() {
+        val expected = listOf(0, 2, 5, 10, 20, 40, 80)
+        assertEquals(expected, QualityPrefs.bitrateCapsMbps)
+        assertEquals(expected, expected.map { QualityPrefs.storedBitrateCapMbps(it) })
+        assertEquals(0, QualityPrefs.storedBitrateCapMbps(3))
+    }
+
+    @Test
     fun deviceQualityPrefixIsStableAndTrimmed() {
         assertEquals("dev_abc123_", deviceQualityPrefix("abc123"))
         assertEquals("dev_abc123_", deviceQualityPrefix("  abc123  "))

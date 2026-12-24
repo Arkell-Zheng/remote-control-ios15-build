@@ -329,15 +329,15 @@ pub(crate) fn stream_bps(q: &Quality, cfg: &PipeConfig, w: u32, h: u32, fps: u32
     chosen.min(cfg.max_bps.unwrap_or(u32::MAX)).max(1_000_000)
 }
 
-/// A picture needs this share of `auto_bps` to look sharp enough: about 10
-/// Mbps for 1440p at 60 frames, 5.6 for 1080p, 2.5 for 720p.
-const NEED_SHARE: f64 = 0.28;
+/// A picture needs this share of `auto_bps` to look sharp enough: about 6.4
+/// Mbps for 1440p at 60 frames, 3.6 for 1080p, 1.6 for 720p.
+const NEED_SHARE: f64 = 0.18;
 /// The rate below a picture's need this long makes the picture smaller...
 const SHRINK_AFTER: Duration = Duration::from_secs(3);
 /// ...and this much over the larger picture's need, this long, makes it
 /// larger again, but not sooner than `GROW_GAP` after the last change: each
 /// change starts a new encoder and a key frame.
-const GROW_MARGIN: f64 = 1.3;
+const GROW_MARGIN: f64 = 1.25;
 const GROW_AFTER: Duration = Duration::from_secs(5);
 const GROW_GAP: Duration = Duration::from_secs(8);
 /// Total brief dip duration tolerated before an upscale countdown resets.
@@ -433,13 +433,10 @@ impl AutoSize {
     }
 
     /// Whether the rate or encoder load now asks for another picture (then `pick` gives it).
-    /// Only a link that holds the rate under `max_bps` counts for bitrate downshifts:
-    /// a highest bitrate the viewer chose keeps its picture unless the encoder is overloaded.
-    pub(crate) fn step(&mut self, rate: f64, max_bps: f64, now: Instant) -> bool {
+    pub(crate) fn step(&mut self, rate: f64, now: Instant) -> bool {
         let Some((q, full, full_fps)) = self.chosen else { return false };
         let steps = Self::steps(q, full, full_fps);
         let need = |i: usize| auto_bps(steps[i].0.0, steps[i].0.1, steps[i].1) as f64 * NEED_SHARE;
-        let free = rate >= 0.9 * max_bps;
         let ((cur_w, cur_h), step_fps) = steps[self.level];
         let cur_fps = if self.active_fps > 0 { step_fps.min(self.active_fps) } else { step_fps };
         let cur_budget_us = 1_000_000.0 / cur_fps.max(1) as f64;
@@ -465,11 +462,11 @@ impl AutoSize {
                 })
                 .unwrap_or(steps.len() - 1);
             Some((target, SHRINK_AFTER))
-        } else if self.level + 1 < steps.len() && rate < need(self.level) && !free {
+        } else if self.level + 1 < steps.len() && rate < need(self.level) {
             Some((self.level + 1, SHRINK_AFTER))
         } else if self.level > 0 {
             (0..self.level)
-                .find(|&i| (free || rate >= GROW_MARGIN * need(i)) && enc_can_grow(i))
+                .find(|&i| rate >= GROW_MARGIN * need(i) && enc_can_grow(i))
                 .map(|target| (target, GROW_AFTER))
         } else {
             None
@@ -670,51 +667,108 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mbps = 1e6;
-        // 1440p@60 needs about 8.4 Mbps: 3 s under it gives 1080p@60.
-        assert!(!a.step(6.0 * mbps, max, at(0)));
-        assert!(!a.step(6.0 * mbps, max, at(2_900)));
-        assert!(a.step(6.0 * mbps, max, at(3_000)));
+        // 1440p@60 needs about 5.4 Mbps: 3 s under it gives 1080p@60.
+        assert!(!a.step(5.0 * mbps, at(0)));
+        assert!(!a.step(5.0 * mbps, at(2_900)));
+        assert!(a.step(5.0 * mbps, at(3_000)));
         assert_eq!(a.pick(q, full, 60), ((1620, 1080), 60));
-        // 1080p@60 needs about 4.7: a dip that recovers within 3 s changes nothing.
-        assert!(!a.step(3.0 * mbps, max, at(4_000)));
-        assert!(!a.step(6.0 * mbps, max, at(6_000)));
-        assert!(!a.step(3.0 * mbps, max, at(7_000)));
-        assert!(a.step(3.0 * mbps, max, at(10_000)));
+        // 1080p@60 needs about 3.04: a dip that recovers within 3 s changes nothing.
+        assert!(!a.step(2.5 * mbps, at(4_000)));
+        assert!(!a.step(5.0 * mbps, at(6_000)));
+        assert!(!a.step(2.5 * mbps, at(7_000)));
+        assert!(a.step(2.5 * mbps, at(10_000)));
         assert_eq!(a.pick(q, full, 60), ((1080, 720), 60));
-        // 720p@60 needs 2.1 Mbps: still lower drops the frame rate to 30 fps.
-        assert!(!a.step(1.5 * mbps, max, at(11_000)));
-        assert!(!a.step(1.5 * mbps, max, at(13_900)));
-        assert!(a.step(1.5 * mbps, max, at(14_000)));
+        // 720p@60 needs 1.35 Mbps: still lower drops the frame rate to 30 fps.
+        assert!(!a.step(1.2 * mbps, at(11_000)));
+        assert!(!a.step(1.2 * mbps, at(13_900)));
+        assert!(a.step(1.2 * mbps, at(14_000)));
         assert_eq!(a.pick(q, full, 60), ((1080, 720), 30));
-        // Recovery reverses the order: 30->60 fps first (needs 1.3 * 2.1 = 2.73 Mbps),
+        // Recovery reverses the order: 30->60 fps first (needs 1.25 * 1.35 ≈ 1.69 Mbps),
         // respecting GROW_AFTER (5 s) and GROW_GAP (8 s since last change at 14 s).
-        assert!(!a.step(3.0 * mbps, max, at(15_000)));
-        assert!(!a.step(3.0 * mbps, max, at(20_000)), "6 s after last change < 8 s GROW_GAP");
-        assert!(!a.step(3.0 * mbps, max, at(21_900)), "7.9 s after last change");
-        assert!(a.step(3.0 * mbps, max, at(22_000)));
+        assert!(!a.step(3.0 * mbps, at(15_000)));
+        assert!(!a.step(3.0 * mbps, at(20_000)), "6 s after last change < 8 s GROW_GAP");
+        assert!(!a.step(3.0 * mbps, at(21_900)), "7.9 s after last change");
+        assert!(a.step(3.0 * mbps, at(22_000)));
         assert_eq!(a.pick(q, full, 60), ((1080, 720), 60));
-        // Then 720p->1080p (needs 1.3 * 4.725 = 6.14 Mbps).
-        assert!(!a.step(6.5 * mbps, max, at(23_000)));
-        assert!(!a.step(6.5 * mbps, max, at(28_000)), "5 s at rate, but 6 s since change < 8 s");
-        assert!(a.step(6.5 * mbps, max, at(30_000)));
+        // Then 720p->1080p (needs 1.25 * 3.04 ≈ 3.80 Mbps).
+        assert!(!a.step(4.0 * mbps, at(23_000)));
+        assert!(!a.step(4.0 * mbps, at(28_000)), "5 s at rate, but 6 s since change < 8 s");
+        assert!(a.step(4.0 * mbps, at(30_000)));
         assert_eq!(a.pick(q, full, 60), ((1620, 1080), 60));
-        // Then 1080p->full (at max = free link, respecting GROW_AFTER and GROW_GAP).
-        assert!(!a.step(max, max, at(35_000)));
-        assert!(!a.step(max, max, at(39_000)), "4 s at rate");
-        assert!(a.step(max, max, at(40_000)));
+        // Then 1080p->full (respecting GROW_AFTER and GROW_GAP).
+        assert!(!a.step(max, at(35_000)));
+        assert!(!a.step(max, at(39_000)), "4 s at rate");
+        assert!(a.step(max, at(40_000)));
         assert_eq!(a.pick(q, full, 60), (full, 60));
-        // A highest bitrate the viewer chose below the need (rate == max) keeps the picture...
+        // Reaching a manual 5 Mbps cap still shrinks this 5.4 Mbps picture.
+        let capped = Quality { kbps: 5_000, ..q };
+        assert_eq!(a.pick(capped, full, 60), (full, 60));
         let low = 5.0 * mbps;
-        assert!(!a.step(low, low, at(70_000)));
-        assert!(!a.step(low, low, at(80_000)));
-        assert_eq!(a.pick(q, full, 60), (full, 60));
-        // ...and another choice starts at the chosen picture again.
-        assert!(a.step(1.0 * mbps, max, at(81_000)) || a.step(1.0 * mbps, max, at(84_000)));
+        assert!(!a.step(low, at(70_000)));
+        assert!(a.step(low, at(80_000)));
+        assert_eq!(a.pick(capped, full, 60), ((1620, 1080), 60));
+        // Another choice starts at the chosen picture again.
+        assert!(a.step(1.0 * mbps, at(81_000)) || a.step(1.0 * mbps, at(84_000)));
         let q720 = Quality { short: 720, fit_w: 0, fit_h: 0, ..q };
         let small = picture_size(2880, 1920, &q720, 0);
         assert_eq!(a.pick(q720, small, 60), (small, 60));
         assert_eq!(AutoSize::steps(q720, small, 60), vec![(small, 60), (small, 30)], "fixed 720p only steps fps");
         assert_eq!(AutoSize::steps(q720, small, 30), vec![(small, 30)], "never below 30 fps");
+    }
+
+    #[test]
+    fn auto_size_holds_and_recovers_at_desktop_bitrate_caps() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        for (full, fps, cap_mbps, need_mbps, grow_mbps) in [
+            ((1920, 1080), 60, 5, 3.60, 4.50),
+            ((3840, 2160), 60, 20, 14.40, 18.00),
+            ((2560, 1440), 60, 10, 6.40, 8.00),
+            ((1920, 1080), 120, 10, 5.09, 6.36),
+        ] {
+            let q = Quality { fit_w: full.0, fit_h: full.1, kbps: cap_mbps * 1000, auto_fps: true, ..Quality::default() };
+            let cap = f64::from(q.kbps) * 1000.0;
+            let need = f64::from(auto_bps(full.0.into(), full.1.into(), fps)) * NEED_SHARE;
+            let grow = GROW_MARGIN * need;
+            assert!((need / 1e6 - need_mbps).abs() < 0.005);
+            assert!((grow / 1e6 - grow_mbps).abs() < 0.005);
+            let size = (u32::from(full.0), u32::from(full.1));
+            let mut a = AutoSize::default();
+            assert_eq!(a.pick(q, size, fps), (size, fps));
+            assert!(!a.step(cap, at(0)));
+            assert!(!a.step(cap, at(5)));
+            assert!(!a.step(need - 1.0, at(6)));
+            assert!(a.step(need - 1.0, at(9)));
+            assert_ne!(a.pick(q, size, fps), (size, fps));
+            assert!(!a.step(grow - 1.0, at(10)));
+            assert!(!a.step(grow - 1.0, at(18)));
+            assert!(!a.step(cap, at(19)));
+            assert!(a.step(cap, at(24)));
+            assert_eq!(a.pick(q, size, fps), (size, fps));
+        }
+    }
+
+    #[test]
+    fn two_mbps_cap_settles_at_720p60_and_recovers_from_30_fps() {
+        let q = Quality { fit_w: 1920, fit_h: 1080, kbps: 2000, auto_fps: true, ..Quality::default() };
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut a = AutoSize::default();
+        let pick = |a: &mut AutoSize| a.pick(q, (1920, 1080), 60);
+        assert_eq!(pick(&mut a), ((1920, 1080), 60));
+        assert!(!a.step(2e6, at(0)));
+        assert!(a.step(2e6, at(3)));
+        assert_eq!(pick(&mut a), ((1280, 720), 60));
+        assert!(!a.step(2e6, at(4)));
+        assert!(!a.step(2e6, at(14)));
+        assert!(!a.step(1.59e6, at(15)));
+        assert!(a.step(1.59e6, at(18)));
+        assert_eq!(pick(&mut a), ((1280, 720), 30));
+        assert!(!a.step(1.99e6, at(19)));
+        assert!(!a.step(1.99e6, at(27)));
+        assert!(!a.step(2e6, at(28)));
+        assert!(a.step(2e6, at(33)));
+        assert_eq!(pick(&mut a), ((1280, 720), 60));
     }
 
     #[test]
@@ -724,8 +778,8 @@ mod tests {
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q, full, 60), (full, 60));
         let t0 = Instant::now();
-        assert!(!a.step(2.0e6, 20.0e6, t0));
-        assert!(a.step(2.0e6, 20.0e6, t0 + Duration::from_secs(3)));
+        assert!(!a.step(2.0e6, t0));
+        assert!(a.step(2.0e6, t0 + Duration::from_secs(3)));
         // In-place bitrate adjustment changes `kbps` before `Next::Picture` calls `pick`.
         let q_new_kbps = Quality { kbps: 8_000, ..q };
         assert_eq!(a.pick(q_new_kbps, full, 60), ((1280, 720), 60));
@@ -735,7 +789,6 @@ mod tests {
     fn auto_size_multitier_jump_does_not_inherit_timer_and_grace_is_bounded() {
         let q = Quality { fit_w: 1920, fit_h: 1080, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
         let full = (1920, 1080);
-        let max = auto_bps(1920, 1080, 60) as f64; // 20 Mbps
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q, full, 60), (full, 60));
         let t0 = Instant::now();
@@ -743,43 +796,42 @@ mod tests {
         let mbps = 1e6;
 
         // Drop 1080p60 -> 720p60 -> 720p30.
-        assert!(!a.step(1.5 * mbps, max, at(0)));
-        assert!(a.step(1.5 * mbps, max, at(3_000)));
+        assert!(!a.step(1.5 * mbps, at(0)));
+        assert!(a.step(1.5 * mbps, at(3_000)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
-        assert!(!a.step(1.5 * mbps, max, at(3_100)));
-        assert!(a.step(1.5 * mbps, max, at(6_100)));
+        assert!(!a.step(1.5 * mbps, at(3_100)));
+        assert!(a.step(1.5 * mbps, at(6_100)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
 
-        // Qualify for 720p60 (4.0M >= 3.24M) for 4s, then jump to 10.0M (>= 7.28M for 1080p60).
+        // Qualify for 720p60 (4.0M >= 2.0M) for 4s, then jump to 10.0M (>= 4.5M for 1080p60).
         // 1080p60 MUST NOT inherit 720p60's 4s timer: it must earn its own full 5s.
-        assert!(!a.step(4.0 * mbps, max, at(15_000)));
-        assert!(!a.step(4.0 * mbps, max, at(19_000)));
-        assert!(!a.step(10.0 * mbps, max, at(19_100)), "target upgraded to 1080p60, timer restarts");
-        assert!(!a.step(10.0 * mbps, max, at(23_900)), "4.8s at 1080p60 target < 5s");
-        // Single 200ms dip at 24.0s (below 7.28M, still above 3.24M) is absorbed by 500ms grace.
-        assert!(!a.step(5.0 * mbps, max, at(24_000)));
-        assert!(!a.step(10.0 * mbps, max, at(24_200)), "200ms dip paused timer, needs 5.2s wall clock");
-        assert!(a.step(10.0 * mbps, max, at(24_300)), "direct jump 720p30 -> 1080p60 after 5s qualified");
+        assert!(!a.step(4.0 * mbps, at(15_000)));
+        assert!(!a.step(4.0 * mbps, at(19_000)));
+        assert!(!a.step(10.0 * mbps, at(19_100)), "target upgraded to 1080p60, timer restarts");
+        assert!(!a.step(10.0 * mbps, at(23_900)), "4.8s at 1080p60 target < 5s");
+        // Single 200ms dip at 24.0s (below 4.5M, still above 2.0M) is absorbed by 500ms grace.
+        assert!(!a.step(4.0 * mbps, at(24_000)));
+        assert!(!a.step(10.0 * mbps, at(24_200)), "200ms dip paused timer, needs 5.2s wall clock");
+        assert!(a.step(10.0 * mbps, at(24_300)), "direct jump 720p30 -> 1080p60 after 5s qualified");
         assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
 
         // Drop back to 720p60 and verify total grace > 500ms resets countdown (no infinite refill).
-        assert!(!a.step(1.5 * mbps, max, at(25_000)));
-        assert!(a.step(1.5 * mbps, max, at(28_000)));
+        assert!(!a.step(1.5 * mbps, at(25_000)));
+        assert!(a.step(1.5 * mbps, at(28_000)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
-        assert!(!a.step(10.0 * mbps, max, at(37_000)));
-        assert!(!a.step(6.0 * mbps, max, at(40_000))); // dip 1: 300ms
-        assert!(!a.step(10.0 * mbps, max, at(40_300)));
-        assert!(!a.step(6.0 * mbps, max, at(41_000))); // dip 2: 300ms -> total 600ms > 500ms -> reset!
-        assert!(!a.step(10.0 * mbps, max, at(41_300)));
-        assert!(!a.step(10.0 * mbps, max, at(43_000)), "countdown was reset after exceeding 500ms total grace");
-        assert!(a.step(10.0 * mbps, max, at(46_300)), "completes 5s after reset");
+        assert!(!a.step(10.0 * mbps, at(37_000)));
+        assert!(!a.step(4.0 * mbps, at(40_000))); // dip 1: 300ms
+        assert!(!a.step(10.0 * mbps, at(40_300)));
+        assert!(!a.step(4.0 * mbps, at(41_000))); // dip 2: 300ms -> total 600ms > 500ms -> reset!
+        assert!(!a.step(10.0 * mbps, at(41_300)));
+        assert!(!a.step(10.0 * mbps, at(43_000)), "countdown was reset after exceeding 500ms total grace");
+        assert!(a.step(10.0 * mbps, at(46_300)), "completes 5s after reset");
     }
 
     #[test]
-    fn auto_size_free_requires_proven_rate_and_grace_never_counts_toward_5s() {
+    fn auto_size_growth_requires_proven_rate_and_grace_never_counts_toward_5s() {
         let q = Quality { fit_w: 1920, fit_h: 1080, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
         let full = (1920, 1080);
-        let max = auto_bps(1920, 1080, 60) as f64; // 20 Mbps
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q, full, 60), (full, 60));
         let t0 = Instant::now();
@@ -787,42 +839,40 @@ mod tests {
         let mbps = 1e6;
 
         // Drop 1080p60 -> 720p60 -> 720p30.
-        assert!(!a.step(1.5 * mbps, max, at(0)));
-        assert!(a.step(1.5 * mbps, max, at(3_000)));
+        assert!(!a.step(1.5 * mbps, at(0)));
+        assert!(a.step(1.5 * mbps, at(3_000)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
-        assert!(!a.step(1.5 * mbps, max, at(3_100)));
-        assert!(a.step(1.5 * mbps, max, at(6_100)));
+        assert!(!a.step(1.5 * mbps, at(3_100)));
+        assert!(a.step(1.5 * mbps, at(6_100)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
 
         // Multiple dips totaling 450 ms (200 ms + 250 ms) must shift the 5 s
         // deadline by exactly 450 ms (grace time never counts toward 5 s).
-        assert!(!a.step(10.0 * mbps, max, at(15_000)));
-        assert!(!a.step(5.0 * mbps, max, at(17_000))); // dip 1 start
-        assert!(!a.step(10.0 * mbps, max, at(17_200))); // +200 ms
-        assert!(!a.step(2.0 * mbps, max, at(18_500))); // dip 2 start (want == None)
-        assert!(!a.step(10.0 * mbps, max, at(18_750))); // +250 ms -> total 450 ms
-        assert!(!a.step(10.0 * mbps, max, at(20_449)), "450 ms grace must not count toward 5 s");
-        assert!(a.step(10.0 * mbps, max, at(20_450)), "exactly 5000 ms qualified time");
+        assert!(!a.step(10.0 * mbps, at(15_000)));
+        assert!(!a.step(4.0 * mbps, at(17_000))); // dip 1 start
+        assert!(!a.step(10.0 * mbps, at(17_200))); // +200 ms
+        assert!(!a.step(1.9 * mbps, at(18_500))); // dip 2 start (want == None)
+        assert!(!a.step(10.0 * mbps, at(18_750))); // +250 ms -> total 450 ms
+        assert!(!a.step(10.0 * mbps, at(20_449)), "450 ms grace must not count toward 5 s");
+        assert!(a.step(10.0 * mbps, at(20_450)), "exactly 5000 ms qualified time");
         assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
 
-        // Low manual max_bps (5 Mbps): `free` (>= 4.5 Mbps) still requires
-        // holding the proven rate for the full 5 s + 8 s gap, never instant.
-        let low_max = 5.0 * mbps;
-        assert!(!a.step(1.5 * mbps, low_max, at(21_000)));
-        assert!(a.step(1.5 * mbps, low_max, at(24_000)));
+        // Drop again to check recovery only reaches tiers the budget qualifies for.
+        assert!(!a.step(1.5 * mbps, at(21_000)));
+        assert!(a.step(1.5 * mbps, at(24_000)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
-        assert!(!a.step(1.5 * mbps, low_max, at(24_100)));
-        assert!(a.step(1.5 * mbps, low_max, at(27_100)));
+        assert!(!a.step(1.5 * mbps, at(24_100)));
+        assert!(a.step(1.5 * mbps, at(27_100)));
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 30));
-        // Below 0.9 * low_max (4.5M) and below 7.28M: cannot jump to 1080p60.
-        assert!(!a.step(4.0 * mbps, low_max, at(36_000)));
-        assert!(a.step(4.0 * mbps, low_max, at(41_000)), "4.0M only qualifies for 720p60, not free");
+        // Below the 4.5M growth threshold: cannot jump to 1080p60.
+        assert!(!a.step(4.0 * mbps, at(36_000)));
+        assert!(a.step(4.0 * mbps, at(41_000)), "4.0M only qualifies for 720p60");
         assert_eq!(a.pick(q, full, 60), ((1280, 720), 60));
-        // At 4.6M (>= 0.9 * low_max): `free` qualifies for 1080p60, but must wait full 5 s + 8 s gap.
-        assert!(!a.step(4.6 * mbps, low_max, at(42_000)));
-        assert!(!a.step(4.6 * mbps, low_max, at(46_999)), "4.999 s < 5 s");
-        assert!(!a.step(4.6 * mbps, low_max, at(48_999)), "7.999 s since last change < 8 s GROW_GAP");
-        assert!(a.step(4.6 * mbps, low_max, at(49_000)));
+        // At 4.6M, 1080p60 qualifies but must wait the full 5 s and 8 s gap.
+        assert!(!a.step(4.6 * mbps, at(42_000)));
+        assert!(!a.step(4.6 * mbps, at(46_999)), "4.999 s < 5 s");
+        assert!(!a.step(4.6 * mbps, at(48_999)), "7.999 s since last change < 8 s GROW_GAP");
+        assert!(a.step(4.6 * mbps, at(49_000)));
         assert_eq!(a.pick(q, full, 60), ((1920, 1080), 60));
     }
 
@@ -836,37 +886,36 @@ mod tests {
         let q_fixed_res = Quality { fit_w: 0, fit_h: 0, short: 1440, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
         let full = picture_size(2880, 1920, &q_fixed_res, 0);
         assert_eq!(full, (2160, 1440));
-        let max = auto_bps(full.0, full.1, 60) as f64;
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q_fixed_res, full, 60), (full, 60));
-        assert!(!a.step(2.0 * mbps, max, at(0)));
-        assert!(a.step(2.0 * mbps, max, at(3_000)));
+        assert!(!a.step(2.0 * mbps, at(0)));
+        assert!(a.step(2.0 * mbps, at(3_000)));
         assert_eq!(a.pick(q_fixed_res, full, 60), (full, 30));
         // Stays at full@30 even at 1 Mbps.
-        assert!(!a.step(1.0 * mbps, max, at(4_000)));
-        assert!(!a.step(1.0 * mbps, max, at(10_000)));
+        assert!(!a.step(1.0 * mbps, at(4_000)));
+        assert!(!a.step(1.0 * mbps, at(10_000)));
         assert_eq!(a.pick(q_fixed_res, full, 60), (full, 30));
 
         // Fixed resolution + fixed fps: nothing ever changes.
         let q_fixed_both = Quality { auto_fps: false, ..q_fixed_res };
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q_fixed_both, full, 60), (full, 60));
-        assert!(!a.step(1.0 * mbps, max, at(0)));
-        assert!(!a.step(1.0 * mbps, max, at(10_000)));
+        assert!(!a.step(1.0 * mbps, at(0)));
+        assert!(!a.step(1.0 * mbps, at(10_000)));
         assert_eq!(a.pick(q_fixed_both, full, 60), (full, 60));
 
         // Auto resolution + fixed fps: only the size changes, fps never drops.
         let q_auto_res = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: false };
         let mut a = AutoSize::default();
         assert_eq!(a.pick(q_auto_res, full, 60), (full, 60));
-        assert!(!a.step(1.0 * mbps, max, at(0)));
-        assert!(a.step(1.0 * mbps, max, at(3_000)));
+        assert!(!a.step(1.0 * mbps, at(0)));
+        assert!(a.step(1.0 * mbps, at(3_000)));
         assert_eq!(a.pick(q_auto_res, full, 60), ((1620, 1080), 60));
-        assert!(!a.step(1.0 * mbps, max, at(3_100)));
-        assert!(a.step(1.0 * mbps, max, at(6_100)));
+        assert!(!a.step(1.0 * mbps, at(3_100)));
+        assert!(a.step(1.0 * mbps, at(6_100)));
         assert_eq!(a.pick(q_auto_res, full, 60), ((1080, 720), 60));
-        assert!(!a.step(1.0 * mbps, max, at(6_200)));
-        assert!(!a.step(1.0 * mbps, max, at(20_000)));
+        assert!(!a.step(1.0 * mbps, at(6_200)));
+        assert!(!a.step(1.0 * mbps, at(20_000)));
         assert_eq!(a.pick(q_auto_res, full, 60), ((1080, 720), 60));
     }
 
@@ -893,27 +942,27 @@ mod tests {
         // 1440p@120 with 15 ms encode jumps directly to 720p@120 (1080p estimate
         // 8.44 ms > 7.08 ms budget; 720p estimate 3.75 ms <= 7.08 ms).
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(15_000, false, false); }
-        assert!(!a.step(max, max, at(0)));
-        assert!(!a.step(max, max, at(2_900)));
-        assert!(a.step(max, max, at(3_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(!a.step(max, at(2_900)));
+        assert!(a.step(max, at(3_000)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
 
         // 720p@120 -> 720p@60 (8 ms > 85% of 8.33 ms).
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(8_000, false, false); }
-        assert!(!a.step(max, max, at(3_100)));
-        assert!(a.step(max, max, at(6_100)));
+        assert!(!a.step(max, at(3_100)));
+        assert!(a.step(max, at(6_100)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
 
         // Idle screen (0 new samples): enc_limited blocks upshift, no oscillation.
-        assert!(!a.step(max, max, at(7_000)));
-        assert!(!a.step(max, max, at(22_000)));
+        assert!(!a.step(max, at(7_000)));
+        assert!(!a.step(max, at(22_000)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
 
         // Active again at 720p@60 with 8 ms encode: comfortably within 16.67 ms
         // budget, but above 60% of 120 Hz budget (5 ms), so stays at 720p@60.
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(8_000, false, false); }
-        assert!(!a.step(max, max, at(23_000)));
-        assert!(!a.step(max, max, at(37_000)));
+        assert!(!a.step(max, at(23_000)));
+        assert!(!a.step(max, at(37_000)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 60));
 
         // Very slow software encoder (100 ms at 1440p@120) jumps straight to
@@ -921,8 +970,8 @@ mod tests {
         let mut sw = AutoSize::default();
         assert_eq!(sw.pick(q, full, 120), ((2560, 1440), 120));
         for _ in 0..ENC_MIN_SAMPLES { sw.observe_encode(100_000, false, false); }
-        assert!(!sw.step(max, max, at(0)));
-        assert!(sw.step(max, max, at(3_000)));
+        assert!(!sw.step(max, at(0)));
+        assert!(sw.step(max, at(3_000)));
         assert_eq!(sw.pick(q, full, 120), ((1280, 720), 30));
     }
 
@@ -937,8 +986,8 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
         for _ in 0..20 { a.observe_encode(2_000, false, false); }
-        assert!(!a.step(max, max, at(0)));
-        assert!(!a.step(max, max, at(10_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(!a.step(max, at(10_000)));
         assert_eq!(a.pick(q, full, 120), (full, 120));
     }
 
@@ -954,16 +1003,16 @@ mod tests {
 
         // Temporary spike forces downshift to 1080p@120.
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(10_000, false, false); }
-        assert!(!a.step(max, max, at(0)));
-        assert!(a.step(max, max, at(3_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(a.step(max, at(3_000)));
         assert_eq!(a.pick(q, full, 120), ((1920, 1080), 120));
 
         // Load clears: 2 ms at 1080p scales to ~3.56 ms at 1440p (<= 60% of 8.33 ms).
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(2_000, false, false); }
-        assert!(!a.step(max, max, at(4_000)));
-        assert!(!a.step(max, max, at(9_000)), "6 s since change < 8 s GROW_GAP");
-        assert!(!a.step(max, max, at(10_900)), "7.9 s since change < 8 s GROW_GAP");
-        assert!(a.step(max, max, at(11_000)));
+        assert!(!a.step(max, at(4_000)));
+        assert!(!a.step(max, at(9_000)), "6 s since change < 8 s GROW_GAP");
+        assert!(!a.step(max, at(10_900)), "7.9 s since change < 8 s GROW_GAP");
+        assert!(a.step(max, at(11_000)));
         assert_eq!(a.pick(q, full, 120), (full, 120));
     }
 
@@ -982,8 +1031,8 @@ mod tests {
             a.observe_encode(50_000, false, true);
         }
         assert_eq!(a.enc_samples, 0);
-        assert!(!a.step(max, max, at(0)));
-        assert!(!a.step(max, max, at(5_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(!a.step(max, at(5_000)));
 
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(2_000, false, false); }
         for _ in 0..10 {
@@ -992,8 +1041,8 @@ mod tests {
         }
         assert_eq!(a.enc_samples, ENC_MIN_SAMPLES);
         assert!((a.enc_ewma_us - 2_000.0).abs() < 1e-6);
-        assert!(!a.step(max, max, at(6_000)));
-        assert!(!a.step(max, max, at(10_000)));
+        assert!(!a.step(max, at(6_000)));
+        assert!(!a.step(max, at(10_000)));
         assert_eq!(a.pick(q, full, 120), (full, 120));
     }
 
@@ -1010,8 +1059,8 @@ mod tests {
 
         // 7.5 ms exceeds 85% of 8.33 ms (120 fps) but is only 45% of 16.67 ms (60 fps).
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(7_500, false, false); }
-        assert!(!a.step(max, max, at(0)));
-        assert!(!a.step(max, max, at(5_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(!a.step(max, at(5_000)));
         assert_eq!(a.pick(q, full, 120), (full, 120));
     }
 
@@ -1027,18 +1076,18 @@ mod tests {
 
         // Level 0 -> 1 via encoder overload (10 ms at 1440p -> ~5.6 ms at 1080p, sustainable at 120 fps).
         for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(10_000, false, false); }
-        assert!(!a.step(max, max, at(0)));
-        assert!(a.step(max, max, at(3_000)));
+        assert!(!a.step(max, at(0)));
+        assert!(a.step(max, at(3_000)));
         assert_eq!(a.pick(q, full, 120), ((1920, 1080), 120));
 
         // Level 1 -> 2 via network rate drop (no encoder overload).
-        assert!(!a.step(1.0e6, max, at(4_000)));
-        assert!(a.step(1.0e6, max, at(7_000)));
+        assert!(!a.step(1.0e6, at(4_000)));
+        assert!(a.step(1.0e6, at(7_000)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
 
         // Idle screen (0 encode samples) + full link recovery must not jump back to overloaded tier.
-        assert!(!a.step(max, max, at(16_000)));
-        assert!(!a.step(max, max, at(25_000)));
+        assert!(!a.step(max, at(16_000)));
+        assert!(!a.step(max, at(25_000)));
         assert_eq!(a.pick(q, full, 120), ((1280, 720), 120));
     }
 

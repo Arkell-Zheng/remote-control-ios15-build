@@ -50,14 +50,6 @@ export const QualityFpsPresets: Array<QualityPreset> = [
   { value: 144, label: '144' },
 ];
 
-export const QualityMbpsPresets: Array<QualityPreset> = [
-  { value: 0, label: '自动' },
-  { value: 10, label: '10M' },
-  { value: 20, label: '20M' },
-  { value: 40, label: '40M' },
-  { value: 80, label: '80M' },
-];
-
 /**
  * Curated HarmonyOS NEXT native SymbolGlyph resources (`sys.symbol.*`).
  * All names are verified against HarmonyOS SDK API 12–23.

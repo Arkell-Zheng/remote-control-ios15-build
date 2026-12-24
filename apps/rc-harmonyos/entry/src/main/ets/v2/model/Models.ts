@@ -673,7 +673,7 @@ export class QualityPrefs {
   readonly resPreset: number;
   /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
   readonly fpsPreset: number;
-  /** 0 = 自动, 5 / 10 / 20 / 40 / 80 Mbps */
+  /** 码率上限：0 = 自动, 2 / 5 / 10 / 20 / 40 / 80 Mbps */
   readonly mbpsPreset: number;
   /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
   readonly yuv444: boolean;

@@ -25,7 +25,7 @@ export const MAX_DEVICE_NAME_LEN: number = 32;
 
 const VALID_RES_PRESETS: ReadonlyArray<number> = [0, 1, 1440, 1080, 720];
 const VALID_FPS_PRESETS: ReadonlyArray<number> = [0, 30, 60, 90, 120, 144];
-const VALID_MBPS_PRESETS: ReadonlyArray<number> = [0, 5, 10, 20, 40, 80];
+const VALID_MBPS_PRESETS: ReadonlyArray<number> = [0, 2, 5, 10, 20, 40, 80];
 
 export function deviceQualityPrefix(deviceId: string): string {
   return `dev_${deviceId.trim()}_`;

@@ -1196,6 +1196,7 @@ export struct FullscreenControlCenter {
           CcSegmentedBar({
             options: [
               { key: '0', label: this.strings.fsAuto },
+              { key: '2', label: '2M' },
               { key: '5', label: '5M' },
               { key: '10', label: '10M' },
               { key: '20', label: '20M' },

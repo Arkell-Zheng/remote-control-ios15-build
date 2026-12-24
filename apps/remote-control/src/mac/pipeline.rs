@@ -823,30 +823,32 @@ fn stream(
     let refresh = source.refresh_hz();
     let full_fps = stream_fps(&quality, &cfg, refresh);
     let ((mut w, mut h), requested_fps) = auto.pick(quality, full, full_fps);
-    let mut max_bps = stream_bps(&quality, &cfg, w, h, requested_fps);
+    let mut max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
+    let mut enc_max_bps = stream_bps(&quality, &cfg, w, h, requested_fps);
     tx.configure(requested_fps, max_bps as f64);
-    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
+    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, enc_max_bps);
     let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
     let mut enc = new_encoder(w, h, requested_fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
     let mut fps = enc.fps;
-    if !enc.hardware {
+    let software_fallback = !enc.hardware;
+    if software_fallback {
         let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, requested_fps);
         if (sw_w, sw_h) != (w, h) {
             drop(enc);
             w = sw_w;
             h = sw_h;
-            max_bps = stream_bps(&quality, &cfg, w, h, sw_fps);
-            let sw_start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
+            let sw_max_bps = stream_bps(&quality, &cfg, w, h, sw_fps);
+            let sw_start_bps = (tx.bitrate() as u32).clamp(1_000_000, sw_max_bps);
             enc = new_encoder(w, h, sw_fps, &cfg, quirks, sw_start_bps, false)?;
             fps = enc.fps;
-            tx.configure(fps, max_bps as f64);
         } else if sw_fps != fps {
             fps = enc.set_fps(sw_fps);
         }
     }
-    if fps != requested_fps {
+    if software_fallback || fps != requested_fps {
         auto.set_active_fps(fps);
-        max_bps = stream_bps(&quality, &cfg, w, h, fps);
+        enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
+        if software_fallback { max_bps = enc_max_bps; }
         tx.configure(fps, max_bps as f64);
     }
     let can444 = can444 && !quirks.no_444;
@@ -945,7 +947,7 @@ fn stream(
                 due = None;
             }
         }
-        if enc.hardware && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if enc.hardware && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), Instant::now()) {
             let ((nw, nh), nfps) = auto.pick(quality, full, full_fps);
             if (nw, nh) != (w, h) {
                 return Ok(Next::Picture);
@@ -954,7 +956,7 @@ fn stream(
             if fps != nfps {
                 auto.set_active_fps(fps);
             }
-            max_bps = stream_bps(&quality, &cfg, w, h, fps);
+            enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
             tx.configure(fps, max_bps as f64);
             let new_cfg = Config { width: w, height: h, fps, bgra: enc.yuv444 };
             let invalidated = cap.reconfigure(new_cfg, sh)?;
@@ -1030,8 +1032,9 @@ fn stream(
             due = Some(pace.next(due, Instant::now()));
             continue;
         };
-        if should_change(enc.bitrate, chosen, last_change.elapsed(), false) {
-            enc.set_bitrate(chosen);
+        let rate = chosen.min(enc_max_bps);
+        if enc.bitrate > enc_max_bps || should_change(enc.bitrate, rate, last_change.elapsed(), false) {
+            enc.set_bitrate(rate);
             last_change = Instant::now();
         }
         let Some(frame) = cap.last.as_ref() else {

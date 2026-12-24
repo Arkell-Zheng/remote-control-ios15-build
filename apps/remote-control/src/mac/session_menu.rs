@@ -144,7 +144,7 @@ pub(super) fn picture(c: Choice, sharp: bool, route: bool, live: Option<PictureL
             quality::FRAME_RATES.map(|v| opt(auto(v.into(), "fps"), Fps(v), c.fps == v, true)),
         ),
         group_rich(
-            tr("码率", "Bitrate"),
+            tr("码率上限", "Max Bitrate"),
             rate_sub,
             Some("waveform.path.ecg"),
             quality::BITRATES.map(|v| opt(auto(v, "Mbps"), Rate(v), c.mbps == v, true)),
@@ -650,9 +650,10 @@ mod tests {
 
     #[test]
     fn picture_tracks_choice_and_capabilities() {
-        let c = Choice { fps: 120, ..Default::default() };
+        let c = Choice { fps: 120, mbps: 2, ..Default::default() };
         let items = picture(c, false, false, None);
         assert!(has(&items, &|a, on, _| *a == Action::Fps(120) && on));
+        assert!(has(&items, &|a, on, enabled| *a == Action::Rate(2) && on && enabled));
         assert!(!has(&items, &|a, _, _| matches!(a, Action::Sharp(_) | Action::Relay(_))));
         let yes = picture(c, true, true, None);
         assert!(has(&yes, &|a, _, _| matches!(a, Action::Sharp(true))));

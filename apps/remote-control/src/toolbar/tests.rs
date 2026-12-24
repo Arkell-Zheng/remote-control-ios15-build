@@ -771,6 +771,25 @@ fn validate_mon_draft_accepts_portrait_and_rejects_out_of_range() {
 }
 
 #[test]
+fn picture_menu_fits_all_bitrate_cap_presets() {
+    for scale in [100, 150] {
+        let menu = menu_layout(&|v| v * scale / 100);
+        let (_, label) = menu.labels.iter().find(|(s, _)| *s == tr("码率上限", "Max bitrate")).unwrap();
+        let mut right = label.right;
+        let mut rates = Vec::new();
+        for (chip, _, r) in &menu.chips {
+            if let Chip::Mbps(rate) = chip {
+                assert!(r.left >= right && r.right > r.left && r.right <= menu.size.0);
+                assert!(r.top >= label.top && r.bottom <= label.bottom);
+                right = r.right;
+                rates.push(*rate);
+            }
+        }
+        assert_eq!(rates, [0, 2, 5, 10, 20, 40, 80]);
+    }
+}
+
+#[test]
 fn audio_menu_sliders_hit_test() {
     let mut st = test_state();
     let px = |v: i32| v;

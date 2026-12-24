@@ -390,7 +390,7 @@ data class QualityPrefs(
     val resPreset: Int = 0,
     /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
     val fpsPreset: Int = 0,
-    /** 0 = 自动, 5 / 10 / 20 / 40 / 80 Mbps */
+    /** 码率上限（Mbps），0 = 自动 */
     val mbpsPreset: Int = 0,
     /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
     val yuv444: Boolean = false,
@@ -398,7 +398,13 @@ data class QualityPrefs(
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
     val showStatsHud: Boolean = false,
-)
+) {
+    companion object {
+        internal val bitrateCapsMbps = listOf(0, 2, 5, 10, 20, 40, 80)
+
+        internal fun storedBitrateCapMbps(mbps: Int): Int = if (mbps in bitrateCapsMbps) mbps else 0
+    }
+}
 
 @Immutable
 data class AudioState(

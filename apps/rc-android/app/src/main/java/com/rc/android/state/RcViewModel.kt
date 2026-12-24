@@ -2095,7 +2095,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
-            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
+            mbpsPreset = QualityPrefs.storedBitrateCapMbps(rawMbps),
             yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
             showStatsHud = showStatsHud,

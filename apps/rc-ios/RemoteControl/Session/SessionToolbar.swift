@@ -214,7 +214,7 @@ struct SessionToolbar: View {
             Section("画质") {
                 qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
                 qualityPicker("帧率", options: QualityPrefs.fpsOptions, value: fpsBinding)
-                qualityPicker("码率上限", options: QualityPrefs.mbpsOptions, value: mbpsBinding)
+                qualityPicker(model.tr("码率上限", "Max Bitrate"), options: QualityPrefs.mbpsOptions, value: mbpsBinding)
             }
             if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
                 Section {
@@ -340,7 +340,7 @@ struct SessionToolbar: View {
     private func qualityPicker(_ title: String, options: [QualityPrefs.Option], value: Binding<Int>) -> some View {
         Picker(title, selection: value) {
             ForEach(options) { option in
-                Text(option.label).tag(option.value)
+                Text(option.value == 0 ? model.tr(option.label, "Auto") : option.label).tag(option.value)
             }
         }
         .pickerStyle(.menu)

@@ -1896,7 +1896,7 @@ fn stream(
                 due = None;
             }
         }
-        if !enc.is_software() && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if !enc.is_software() && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), Instant::now()) {
             return Ok(Next::Picture);
         }
         // Service mode: do not count on the duplication to report a desktop

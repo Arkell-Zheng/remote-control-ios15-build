@@ -9,7 +9,7 @@ import {
   touchModeFromPref,
   VdisplayPref,
 } from '../../entry/src/main/ets/v2/model/Models.ts';
-import { deviceQualityPrefix, parsePrefsJson, serializePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
+import { deviceQualityPrefix, parsePrefsJson, sanitizeQualityPrefs, serializePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
 
 describe('state/UserPrefsMemoryTest', () => {
   it('migrates legacy code without stale fields resurrecting it on an ordinary save', () => {
@@ -103,6 +103,13 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(next.vdisplayPref.privacyOverlay, true);
     assert.equal(next.pendingPrivacy, null);
     assert.equal(next.privacyNotice, '');
+  });
+
+  it('restores each bitrate cap, including 2 Mbps, and rejects unlisted caps', () => {
+    for (const mbps of [0, 2, 5, 10, 20, 40, 80]) {
+      assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false, false).mbpsPreset, mbps);
+    }
+    assert.equal(sanitizeQualityPrefs(720, 30, 3, false, false, false).mbpsPreset, 0);
   });
 
   it('deviceQualityPrefixIsStableAndTrimmed', () => {

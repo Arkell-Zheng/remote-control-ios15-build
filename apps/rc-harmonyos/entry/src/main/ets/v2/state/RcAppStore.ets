@@ -1744,8 +1744,8 @@ export class RcAppStore {
     const q: QualityPrefs = this.quality;
     const spec: PhoneDisplaySpec = this.phoneSpec;
     const shortSide: number = q.resPreset > 1 ? q.resPreset : 0;
-    const fitW: number = q.resPreset === 1 ? 0 : spec.width;
-    const fitH: number = q.resPreset === 1 ? 0 : spec.height;
+    const fitW: number = q.resPreset === 0 ? spec.width : 0;
+    const fitH: number = q.resPreset === 0 ? spec.height : 0;
     const autoFps: boolean = q.fpsPreset === 0;
     const fps: number = autoFps ? Math.min(spec.hz, 60) : q.fpsPreset;
     const kbps: number = q.mbpsPreset > 0 ? q.mbpsPreset * 1000 : 0;

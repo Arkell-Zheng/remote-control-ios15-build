@@ -1986,7 +1986,7 @@ impl ToolbarUi {
         });
         ui.add_space(6.0);
 
-        labeled_row(ui, label_w, tr("码率", "Bitrate"), pal, |ui| {
+        labeled_row(ui, label_w, tr("码率上限", "Max bitrate"), pal, |ui| {
             for mbps in BITRATES {
                 let lbl = if mbps == 0 { auto.to_owned() } else { format!("{mbps}M") };
                 if chip_btn(ui, &lbl, choice.mbps == mbps, pal, on_glass).clicked() {

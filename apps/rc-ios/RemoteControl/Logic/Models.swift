@@ -224,7 +224,7 @@ struct QualityPrefs: Equatable {
     var resPreset = 0
     /// 0 自动, else 30 / 60 / 120 / 144.
     var fpsPreset = 0
-    /// 0 自动, else the cap in Mbps (10 / 20 / 40 / 80).
+    /// 0 自动, else the cap in Mbps (2 / 5 / 10 / 20 / 40 / 80).
     var mbpsPreset = 0
 
     struct Option: Identifiable {
@@ -249,6 +249,8 @@ struct QualityPrefs: Equatable {
     ]
     static let mbpsOptions: [Option] = [
         Option(value: 0, label: "自动"),
+        Option(value: 2, label: "2M"),
+        Option(value: 5, label: "5M"),
         Option(value: 10, label: "10M"),
         Option(value: 20, label: "20M"),
         Option(value: 40, label: "40M"),

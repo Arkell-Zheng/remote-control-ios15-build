@@ -856,14 +856,7 @@ private fun ControlCenterQualityPage(
         )
     }
     val brOptions = remember(s) {
-        listOf(
-            0 to s.fsAuto,
-            5 to "5M",
-            10 to "10M",
-            20 to "20M",
-            40 to "40M",
-            80 to "80M",
-        )
+        QualityPrefs.bitrateCapsMbps.map { mbps -> mbps to if (mbps == 0) s.fsAuto else "${mbps}M" }
     }
     val chromaOptions = remember(s) {
         listOf(
