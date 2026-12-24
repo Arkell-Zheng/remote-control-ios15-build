@@ -52,24 +52,38 @@ import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -1915,109 +1929,204 @@ fun FullscreenScreen(
             } else if (lockOverlayVisible) {
                 val en = state.appLanguage == com.rc.android.model.AppLanguage.En
                 val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
+                val deviceName = state.activeDevice?.name?.takeIf { it.isNotBlank() }
+                val focusManager = LocalFocusManager.current
+                val noFontPadding = remember { PlatformTextStyle(includeFontPadding = false) }
                 var typedSecret by remember(state.remoteLocked) { mutableStateOf("") }
                 var saveSecret by remember(state.remoteLocked) { mutableStateOf(false) }
+                var showSecret by remember(state.remoteLocked) { mutableStateOf(false) }
+                var inputFocused by remember { mutableStateOf(false) }
+                val canSubmit = !state.unlockBusy && typedSecret.isNotEmpty()
+                val submit: () -> Unit = {
+                    if (canSubmit) {
+                        focusManager.clearFocus()
+                        val s = typedSecret
+                        typedSecret = ""
+                        onSubmitUnlockPassword(s, saveSecret)
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xCC0B0C10))
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    awaitPointerEvent().changes.forEach { it.consume() }
-                                }
-                            }
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            if (unlockDialogOpen) unlockDialogOpen = false
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xFF1A1D24),
+                    LiquidGlassSheetContent(
+                        title = if (en) "Unlock Computer" else "解锁电脑",
+                        onDismiss = {
+                            if (unlockDialogOpen) unlockDialogOpen = false else onReturnToHub()
+                        },
+                        darkOverlay = true,
                         modifier = Modifier
-                            .widthIn(max = 360.dp)
-                            .padding(horizontal = 24.dp),
+                            .widthIn(max = 380.dp)
+                            .padding(horizontal = 20.dp)
+                            .imePadding(),
                     ) {
                         Column(
-                            modifier = Modifier.padding(20.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Text(
-                                text = if (en) "Remote device is locked" else "远程设备已锁屏",
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (hasSaved) {
-                                Button(
-                                    onClick = onUnlockNow,
-                                    enabled = !state.unlockBusy,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(if (en) "One-click unlock (saved)" else "一键解锁（已存密码）")
-                                }
-                            }
-                            OutlinedTextField(
-                                value = typedSecret,
-                                onValueChange = { typedSecret = it },
-                                singleLine = true,
-                                enabled = !state.unlockBusy,
-                                visualTransformation = PasswordVisualTransformation(),
-                                label = { Text(if (en) "Password" else "输入解锁密码") },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(
-                                    checked = saveSecret,
-                                    onCheckedChange = { saveSecret = it },
-                                    enabled = !state.unlockBusy,
-                                )
+                            if (deviceName != null) {
                                 Text(
-                                    text = if (en) "Remember for one-click unlock" else "记住密码（下次一键解锁）",
-                                    color = Color(0xFFD0D5DD),
+                                    text = deviceName,
+                                    color = DarkRcPalette.label2,
                                     fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            val fieldShape = RoundedCornerShape(12.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 46.dp)
+                                    .clip(fieldShape)
+                                    .background(DarkRcPalette.bgField)
+                                    .border(
+                                        width = if (inputFocused) 1.dp else 0.75.dp,
+                                        color = if (inputFocused) {
+                                            DarkRcPalette.accent.copy(alpha = 0.55f)
+                                        } else {
+                                            DarkRcPalette.chipBorder
+                                        },
+                                        shape = fieldShape,
+                                    )
+                                    .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
+                                    if (typedSecret.isEmpty()) {
+                                        Text(
+                                            text = if (en) "Enter password" else "输入解锁密码",
+                                            color = DarkRcPalette.label3,
+                                            style = TextStyle(
+                                                fontSize = 14.5.sp,
+                                                platformStyle = noFontPadding,
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = typedSecret,
+                                        onValueChange = { typedSecret = it.replace("\n", "") },
+                                        singleLine = true,
+                                        enabled = !state.unlockBusy,
+                                        visualTransformation = if (showSecret) {
+                                            VisualTransformation.None
+                                        } else {
+                                            PasswordVisualTransformation()
+                                        },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Password,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                                        textStyle = TextStyle(
+                                            color = DarkRcPalette.label,
+                                            fontSize = 14.5.sp,
+                                            platformStyle = noFontPadding,
+                                        ),
+                                        cursorBrush = SolidColor(DarkRcPalette.accent),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .onFocusChanged { inputFocused = it.isFocused },
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .liquidPress(pressedScale = 0.9f) { showSecret = !showSecret },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (showSecret) {
+                                            Icons.Rounded.VisibilityOff
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = if (showSecret) {
+                                            if (en) "Hide" else "隐藏"
+                                        } else {
+                                            if (en) "Show" else "显示"
+                                        },
+                                        tint = DarkRcPalette.label2,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                             if (!state.unlockError.isNullOrBlank()) {
                                 Text(
                                     text = state.unlockError,
-                                    color = Color(0xFFFF6B6B),
-                                    fontSize = 13.sp,
+                                    color = DarkRcPalette.red,
+                                    fontSize = 12.5.sp,
                                 )
                             }
-                            val submit: () -> Unit = {
-                                val s = typedSecret
-                                typedSecret = ""
-                                onSubmitUnlockPassword(s, saveSecret)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 40.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (en) "Remember password" else "记住密码",
+                                    color = DarkRcPalette.label,
+                                    style = TextStyle(
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        platformStyle = noFontPadding,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                RcSwitch(
+                                    checked = saveSecret,
+                                    onCheckedChange = { if (!state.unlockBusy) saveSecret = it },
+                                    darkOverlay = true,
+                                )
                             }
-                            val submitLabel = if (state.unlockBusy) {
-                                if (en) "Unlocking..." else "正在解锁..."
-                            } else {
-                                if (en) "Unlock" else "解锁"
-                            }
-                            val canSubmit = !state.unlockBusy && typedSecret.isNotEmpty()
                             if (hasSaved) {
-                                OutlinedButton(
-                                    onClick = submit,
-                                    enabled = canSubmit,
+                                LiquidSheetButton(
+                                    text = if (en) "One-click unlock (saved)" else "一键解锁（已存密码）",
+                                    onClick = onUnlockNow,
+                                    primary = true,
+                                    enabled = !state.unlockBusy,
+                                    busy = state.unlockBusy,
+                                    darkOverlay = true,
                                     modifier = Modifier.fillMaxWidth(),
-                                ) { Text(submitLabel) }
+                                )
+                                LiquidSheetButton(
+                                    text = if (en) "Unlock with entered password" else "用输入的密码解锁",
+                                    onClick = submit,
+                                    primary = false,
+                                    enabled = canSubmit,
+                                    busy = false,
+                                    darkOverlay = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             } else {
-                                Button(
+                                LiquidSheetButton(
+                                    text = if (en) "Unlock" else "解锁",
                                     onClick = submit,
+                                    primary = true,
                                     enabled = canSubmit,
+                                    busy = state.unlockBusy,
+                                    darkOverlay = true,
                                     modifier = Modifier.fillMaxWidth(),
-                                ) { Text(submitLabel) }
-                            }
-                            if (unlockDialogOpen) {
-                                TextButton(
-                                    onClick = { unlockDialogOpen = false },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = if (en) "Cancel" else "取消",
-                                        color = Color(0xFFB8C0CC),
-                                    )
-                                }
+                                )
                             }
                         }
                     }
