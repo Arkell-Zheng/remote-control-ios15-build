@@ -69,20 +69,8 @@ function nsToMs(timestampNs: number): number {
   return Math.floor(timestampNs / 1_000_000);
 }
 
-/**
- * Requests keyboard focus on the desktop gesture overlay only when no IME,
- * bottom sheet, or control-center menu is covering the desktop.
- */
-export function requestDesktopFocusIfUnblocked(
-  uiContext: UIContext,
-  focusId: string = DEFAULT_GESTURES_FOCUS_ID,
-  imeActive: boolean = false,
-  sheetCoveringDesktop: boolean = false,
-  menuExpanded: boolean = false,
-): boolean {
-  if (imeActive || sheetCoveringDesktop || menuExpanded) {
-    return false;
-  }
+/** Request the focus target after its desktop owner has been checked. */
+function requestDesktopFocus(uiContext: UIContext, focusId: string): boolean {
   try {
     uiContext.getFocusController().requestFocus(focusId);
     return true;
@@ -204,6 +192,7 @@ const EMPTY_IS_TOUCH_CLAIMED: (id: number) => boolean = (_id: number): boolean =
 export struct FullscreenGestures {
   @Param gesturesEnabled: boolean = true;
   @Param connected: boolean = false;
+  @Param desktopOwnsKeys: boolean = false;
   @Param touchMode: TouchMode = TouchMode.Trackpad;
   @Param hostSupportsNativeTouch: boolean = false;
   @Param nativeMultiTouchEnabled: boolean = false;
@@ -284,7 +273,6 @@ export struct FullscreenGestures {
   @Event onDirectDragPos: (pos: Offset | null) => void = (_pos: Offset | null): void => {};
   @Event onTriggerRipple: (pos: Offset, isRight: boolean) => void =
     (_pos: Offset, _isRight: boolean): void => {};
-  @Event onHardwareKeyEvent: (event: KeyEvent) => boolean = (_event: KeyEvent): boolean => false;
   @Event onReleaseAllKeys: () => void = EMPTY_VOID;
   @Event onContainerSizeChange: (size: IntSize) => void = (_size: IntSize): void => {};
 
@@ -430,14 +418,13 @@ export struct FullscreenGestures {
     if (this.sheetCoveringDesktop) {
       this.cancelAllActiveInteractions();
       this.externalMouseCtrl.releaseAll();
-      this.onReleaseAllKeys();
     }
   }
 
-  @Monitor('imeActive', 'sheetCoveringDesktop')
-  onDesktopUncovered(): void {
-    if (this.connected && !this.imeActive && !this.sheetCoveringDesktop) {
-      this.requestFocusIfAllowed();
+  @Monitor('desktopOwnsKeys')
+  onDesktopOwnerChanged(): void {
+    if (!this.desktopOwnsKeys) {
+      this.onReleaseAllKeys();
     }
   }
 
@@ -728,16 +715,7 @@ export struct FullscreenGestures {
   }
 
   private requestFocusIfAllowed(): boolean {
-    if (!this.env.pageVisible) {
-      return false;
-    }
-    return requestDesktopFocusIfUnblocked(
-      this.getUIContext(),
-      this.focusId,
-      this.imeActive,
-      this.sheetCoveringDesktop,
-      this.menuExpanded,
-    );
+    return this.desktopOwnsKeys && requestDesktopFocus(this.getUIContext(), this.focusId);
   }
 
   private dispatchThreeFingerKeyboard(): void {
@@ -2022,8 +2000,7 @@ export struct FullscreenGestures {
       .height('100%')
       .backgroundColor(Color.Transparent)
       .focusable(true)
-      .focusOnTouch(this.connected && this.gesturesEnabled && !this.imeActive && !this.sheetCoveringDesktop)
-      .defaultFocus(true)
+      .focusOnTouch(this.desktopOwnsKeys && this.gesturesEnabled)
       .hitTestBehavior(HitTestMode.Default)
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
         const w = typeof newArea.width === 'number' ? newArea.width : 0;
@@ -2051,11 +2028,6 @@ export struct FullscreenGestures {
       })
       .onBlur((): void => {
         this.handleFocusLost();
-      })
-      .onKeyEvent((event: KeyEvent): void => {
-        if (this.onHardwareKeyEvent(event)) {
-          event.stopPropagation();
-        }
       })
   }
 }

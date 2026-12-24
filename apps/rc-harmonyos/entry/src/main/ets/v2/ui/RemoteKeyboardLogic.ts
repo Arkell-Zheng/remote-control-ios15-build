@@ -842,47 +842,86 @@ export interface DraftDeleteSpan {
   readonly end: number;
 }
 
-export const KEY_FLAG_SOFT_KEYBOARD: number = 0x00000002;
-export const KEYCODE_BACK: number = 4;
-export const KEYCODE_VOLUME_UP: number = 24;
-export const KEYCODE_VOLUME_DOWN: number = 25;
-export const KEYCODE_DEL: number = 67;
+// Values from HarmonyOS inputDevice.KeyboardType (available since API 9).
+export enum OhosKeyboardType {
+  Unknown = 1,
+  Alphabetic = 2,
+  Digital = 3,
+}
 
-export const KEYBOARD_TYPE_NONE: number = 0;
-export const KEYBOARD_TYPE_NON_ALPHABETIC: number = 1;
-export const KEYBOARD_TYPE_ALPHABETIC: number = 2;
+export interface InputDeviceCaps {
+  readonly keyboardType: number;
+  readonly hasKeyboardSource: boolean;
+  readonly hasJoystickSource: boolean;
+  readonly isVirtual: boolean;
+}
 
-/**
- * Whether hardware key dispatch should intercept a hardware keyboard event and send it
- * straight to the remote PC. Soft-keyboard / IME synthesized key events (KEY_FLAG_SOFT_KEYBOARD,
- * deviceId <= 0, or non-keyboard sources) and any event while a local text editor has focus
- * must never be hijacked.
- */
-export function shouldForwardHardwareKeyToRemote(
-  isFullscreen: boolean,
-  editTextFocused: boolean,
-  deviceId: number,
-  hasDevice: boolean,
-  isVirtualDevice: boolean,
-  isKeyboardSource: boolean,
-  flags: number,
-  keyCode: number,
-  isAlphabeticOrExternal: boolean = true,
-): boolean {
-  if (!isFullscreen || editTextFocused) {
-    return false;
+export type InputDevices = Map<number, InputDeviceCaps>;
+
+export function hasTypingKeyboard(devices: InputDevices): boolean {
+  for (const device of devices.values()) {
+    if (!device.isVirtual && (device.keyboardType === OhosKeyboardType.Alphabetic ||
+      (device.keyboardType === OhosKeyboardType.Unknown && device.hasKeyboardSource && !device.hasJoystickSource))) {
+      return true;
+    }
   }
-  if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource || !isAlphabeticOrExternal) {
-    return false;
+  return false;
+}
+
+/** Only the newest enumeration can replace the complete snapshot. */
+export class InputDeviceScan {
+  private generation: number = 0;
+
+  invalidate(): void {
+    this.generation++;
   }
-  if ((flags & KEY_FLAG_SOFT_KEYBOARD) !== 0) {
-    return false;
+
+  async refresh(list: () => Promise<number[]>, read: (id: number) => InputDeviceCaps,
+    publish: (devices: InputDevices) => void): Promise<void> {
+    const generation = ++this.generation;
+    let ids: number[];
+    try {
+      ids = await list();
+    } catch {
+      ids = [];
+    }
+    if (generation !== this.generation) {
+      return;
+    }
+    const devices: InputDevices = new Map<number, InputDeviceCaps>();
+    for (const id of ids) {
+      try {
+        devices.set(id, read(id));
+      } catch {
+        // The device can disappear between the list and detail queries.
+      }
+    }
+    publish(devices);
   }
-  return keyCode !== KEYCODE_VOLUME_UP && keyCode !== KEYCODE_VOLUME_DOWN;
+}
+
+export enum DesktopKeyRoute { Local, Keyboard, Gamepad }
+
+export function desktopKeyRoute(device: InputDeviceCaps | undefined, keyboardSource: boolean,
+  unknownSource: boolean, scan: number, gamepadKey: number | null): DesktopKeyRoute {
+  if (device === undefined || device.isVirtual) {
+    return DesktopKeyRoute.Local;
+  }
+  const keyboard = scan !== 0 && (device.keyboardType === OhosKeyboardType.Alphabetic ||
+    device.keyboardType === OhosKeyboardType.Digital ||
+    (device.keyboardType === OhosKeyboardType.Unknown && device.hasKeyboardSource));
+  const gamepad = gamepadKey !== null && device.hasJoystickSource;
+  if (keyboard && (keyboardSource || (unknownSource && !gamepad))) {
+    return DesktopKeyRoute.Keyboard;
+  }
+  if (gamepad && (!keyboard || (!keyboardSource && !unknownSource))) {
+    return DesktopKeyRoute.Gamepad;
+  }
+  return DesktopKeyRoute.Local;
 }
 
 export function shouldHandleMouseBackKey(scanCode: number, keyboardType: number): boolean {
-  return scanCode !== 1 && keyboardType !== KEYBOARD_TYPE_ALPHABETIC;
+  return scanCode !== 1 && keyboardType !== OhosKeyboardType.Alphabetic;
 }
 
 function isHighSurrogate(code: number): boolean {

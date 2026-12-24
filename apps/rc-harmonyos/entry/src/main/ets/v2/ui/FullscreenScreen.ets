@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { display, FrameCallback, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { vibrator } from '@kit.SensorServiceKit';
@@ -86,10 +86,13 @@ import {
   OnboardingStore,
   VirtualGamepadTutorialOverlay,
 } from './OnboardingGuide';
-import { handleRemoteHardwareKeyEvent, RemoteDirectImeSink } from './RemoteKeyboard';
+import { dispatchDesktopKey, RemoteDirectImeSink } from './RemoteKeyboard';
 import {
   clampMorphWidthPct,
   DEFAULT_MORPH_WIDTH_PCT,
+  hasTypingKeyboard,
+  InputDeviceCaps,
+  InputDevices,
   KbTab,
   KeyBarModState,
   ModifierStateMachine,
@@ -289,6 +292,19 @@ class TimerBackedKbmScheduler implements KbmTimerScheduler {
   }
 }
 
+class DesktopFocusFrame extends FrameCallback {
+  private readonly request: () => void;
+
+  constructor(request: () => void) {
+    super();
+    this.request = request;
+  }
+
+  onFrame(_time: number): void {
+    this.request();
+  }
+}
+
 /**
  * Fullscreen remote desktop session screen (ArkUI State Management V2).
  *
@@ -296,7 +312,7 @@ class TimerBackedKbmScheduler implements KbmTimerScheduler {
  * - Layer 1 (Video): outer `Stack` for animated `imeLiftY` -> inner `Stack` for instant
  *   `zoomScale` / `panX` / `panY` -> `VideoSurface` (all `HitTestMode.None`).
  * - Layer 2 (Input/Gestures): `FullscreenGestures` sibling handling touch, pen, multi-touch,
- *   external mouse, wheel, hardware keys, 3-finger keyboard toggle, and inertia.
+ *   external mouse, wheel, 3-finger keyboard toggle, and inertia. Hardware keys bubble to the root.
  * - Layer 3 (Overlays & HUD): `CursorOverlay`, `FullscreenTapRippleOverlay`, `StatsHudBadge`,
  *   `VirtualPanJoystick`, `VirtualScrollWheel`, `VirtualGamepadOverlay`,
  *   `VirtualKbmOverlay` / `VirtualKbmEditor`, `RemoteDirectImeSink` + `RemoteKeyBar` +
@@ -309,7 +325,8 @@ class TimerBackedKbmScheduler implements KbmTimerScheduler {
 @ComponentV2
 export struct FullscreenScreen {
   @Param hostWindow: window.Window | undefined = undefined;
-  @Param hasHardwareKeyboard: boolean = false;
+  @Param inputDevices: InputDevices = new Map<number, InputDeviceCaps>();
+  @Param appModalVisible: boolean = false;
   @Param backdrop: GlassBackdrop | undefined = undefined;
 
   @Event onExitToHub: () => void = () => {};
@@ -385,6 +402,8 @@ export struct FullscreenScreen {
 
   // Non-reactive controllers & timers
   private readonly gesturesController: FullscreenGesturesController = new FullscreenGesturesController();
+  private mounted: boolean = false;
+  private focusPending: boolean = false;
   private readonly autoIme: AutoIme = new AutoIme();
   private readonly hapticsPlayer: VirtualKbmHapticsPlayer = new VirtualKbmHapticsPlayer();
   private readonly kbmScheduler: TimerBackedKbmScheduler = new TimerBackedKbmScheduler();
@@ -485,8 +504,19 @@ export struct FullscreenScreen {
   }
 
   @Computed
+  get hasHardwareKeyboard(): boolean {
+    return hasTypingKeyboard(this.inputDevices);
+  }
+
+  @Computed
+  get desktopOwnsKeys(): boolean {
+    return this.store.layer === AppLayer.Fullscreen && this.env.pageVisible && this.isConnected &&
+      !this.isSheetCoveringDesktop && !this.isImeActive;
+  }
+
+  @Computed
   get isSheetCoveringDesktop(): boolean {
-    return this.menuExpanded ||
+    return this.appModalVisible || this.menuExpanded ||
       this.kbmEditorOpen ||
       this.kbmRiskDialogOpen ||
       this.unlockDialogOpen ||
@@ -676,18 +706,44 @@ export struct FullscreenScreen {
     }
   }
 
+  @Monitor('hasHardwareKeyboard')
+  onTypingKeyboardChanged(): void {
+    if (this.hasHardwareKeyboard) {
+      this.resetAutoIme();
+    }
+  }
+
+  @Monitor('desktopOwnsKeys')
+  onDesktopOwnerChanged(): void {
+    if (this.desktopOwnsKeys) {
+      this.scheduleDesktopFocus();
+    }
+  }
+
+  private scheduleDesktopFocus(): void {
+    if (!this.mounted || !this.desktopOwnsKeys || this.focusPending) {
+      return;
+    }
+    this.focusPending = true;
+    this.getUIContext().postFrameCallback(new DesktopFocusFrame((): void => {
+      this.focusPending = false;
+      if (this.mounted && this.desktopOwnsKeys) {
+        this.gesturesController.requestDesktopFocus();
+      }
+    }));
+  }
+
   @Monitor('store.sessionPhase')
   onSessionPhaseChanged(): void {
     if (this.store.sessionPhase !== SessionPhase.Connected) {
       this.unlockPassword = '';
       this.unlockDialogOpen = false;
       this.releaseAllInputs();
-    } else {
-      this.gesturesController.requestDesktopFocus();
     }
   }
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.applyKeyboardAvoidModeNone();
     this.initControllers();
     this.lastMorphHostMac = this.store.hostMac;
@@ -706,6 +762,7 @@ export struct FullscreenScreen {
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
     this.onRegisterBackHandler(null);
     this.store.setImeTargetListener(null);
     this.store.setVirtualRumbleListeners(null, null);
@@ -1219,24 +1276,15 @@ export struct FullscreenScreen {
   }
 
   private handleDesktopKey(event: KeyEvent): boolean {
-    const direct = this.morphImeMode === MorphImeMode.Direct && !this.pcKeyboardOpen;
-    if (!this.isConnected || this.isSheetCoveringDesktop || this.draftFocused || (!direct && this.isImeActive)) {
+    if (!this.desktopOwnsKeys) {
       return false;
     }
-    const gamepad = this.store.getGamepadController();
-    if (gamepad !== null && gamepad.onArkKeyEvent(event, event.deviceId)) {
-      return true;
-    }
-    const sent = handleRemoteHardwareKeyEvent(event, true, false, (scan: number, down: boolean): void => {
-      this.store.sendKey(scan, down);
-    });
-    if (sent && direct && event.type === KeyType.Up) {
-      this.autoIme.manual();
-      this.morphImeMode = MorphImeMode.None;
-      this.imeHeightVp = 0;
-      this.recomputeImeLift();
-    }
-    return sent;
+    return dispatchDesktopKey(event, this.inputDevices,
+      (scan: number, down: boolean): void => this.store.sendKey(scan, down),
+      (id: number, button: number, down: boolean): boolean => {
+        const gamepad = this.store.getGamepadController();
+        return gamepad !== null && gamepad.onRoutedKey(id, button, down);
+      });
   }
 
   private openInputBar(mode: MorphImeMode): void {
@@ -1268,7 +1316,7 @@ export struct FullscreenScreen {
       this.refreshModStatesSnapshot();
     }
     this.recomputeImeLift();
-    this.gesturesController.requestDesktopFocus();
+    this.scheduleDesktopFocus();
   }
 
   private toggleKeyboardFromToolbar(): void {
@@ -1565,7 +1613,6 @@ export struct FullscreenScreen {
     }
     if (this.menuExpanded) {
       this.menuExpanded = false;
-      this.gesturesController.requestDesktopFocus();
       return true;
     }
     if (this.pcKeyboardOpen) {
@@ -1810,6 +1857,7 @@ export struct FullscreenScreen {
           !this.gamepadEditing &&
           !(this.store.virtualGamepadOpen && this.gamepadLayout.effectiveLockTouch),
         connected: this.isConnected,
+        desktopOwnsKeys: this.desktopOwnsKeys,
         touchMode: this.store.touchMode,
         hostSupportsNativeTouch: this.store.hostSupportsMultiTouch,
         nativeMultiTouchEnabled: this.store.nativeMultiTouch,
@@ -1969,7 +2017,6 @@ export struct FullscreenScreen {
         onTriggerRipple: (pos: Offset, isRight: boolean): void => {
           this.triggerRipple(pos, isRight);
         },
-        onHardwareKeyEvent: (event: KeyEvent): boolean => this.handleDesktopKey(event),
         onReleaseAllKeys: (): void => {
           if (this.modMachine !== null) {
             this.modMachine.releaseAll();
@@ -2256,7 +2303,6 @@ export struct FullscreenScreen {
         modifierActive: this.hasActiveModifiers,
         showToken: this.directImeShowToken,
         hostWindow: this.hostWindow,
-        onHardwareKeyEvent: (event: KeyEvent): boolean => this.handleDesktopKey(event),
         onCommitText: (text: string, withEnter: boolean): void => {
           this.sendDraftToRemote(text, withEnter, false);
         },
@@ -2285,7 +2331,7 @@ export struct FullscreenScreen {
           if (this.pcKeyboardOpen || imeDismissDelayMs(Date.now(), this.imeSwitchSuppressUntilMs) > 0) {
             return;
           }
-          if (this.inputBarOpen && this.morphImeMode !== MorphImeMode.None && !this.hasHardwareKeyboard) {
+          if (this.inputBarOpen && this.morphImeMode !== MorphImeMode.None) {
             this.closeInputBar();
             return;
           }
@@ -2677,7 +2723,6 @@ export struct FullscreenScreen {
         morphWidthPct: this.morphWidthPct,
         onDismiss: (): void => {
           this.menuExpanded = false;
-          this.gesturesController.requestDesktopFocus();
         },
         onDisconnect: (): void => {
           this.menuExpanded = false;
@@ -2919,11 +2964,11 @@ export struct FullscreenScreen {
     .width('100%')
     .height('100%')
     .backgroundColor('#FF000000')
-    .onAppear((): void => {
-      // The gesture controller is bound by the child, after this screen's aboutToAppear.
-      if (this.isConnected) {
-        this.gesturesController.requestDesktopFocus();
+    .onKeyEvent((event: KeyEvent): void => {
+      if (this.handleDesktopKey(event)) {
+        event.stopPropagation();
       }
     })
+    .onAppear((): void => this.scheduleDesktopFocus())
   }
 }

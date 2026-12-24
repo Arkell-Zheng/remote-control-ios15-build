@@ -1,5 +1,6 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { inputDevice } from '@kit.InputKit';
 import { preferences } from '@kit.ArkData';
 import {
@@ -25,6 +26,7 @@ import { liveStatsStore } from './state/LiveStatsStore';
 import { parseEasyTierCode, rcAppStore, RcAppStore } from './state/RcAppStore';
 import { windowEnv, WindowEnvStore } from './state/WindowEnvStore';
 import { RcStrings, stringsFor } from './ui/AppStrings';
+import { InputDeviceCaps, InputDevices, InputDeviceScan } from './ui/RemoteKeyboardLogic';
 import { FloatingGlass, LiquidRowPillButton } from './ui/DesignSystem';
 import { DevicesScreen } from './ui/DevicesScreen';
 import {
@@ -145,7 +147,7 @@ export struct AppRoot {
 
   @Local private settingsOpen: boolean = false;
   @Local private qrScannerOpen: boolean = false;
-  @Local private hasHardwareKeyboard: boolean = false;
+  @Local private inputDevices: InputDevices = new Map<number, InputDeviceCaps>();
   @Local private openAddSheetNonce: number = 0;
   @Local private showOnboardingGuide: boolean = false;
   @Local private postUpdateNotes: ReleaseNotesPayload | null = null;
@@ -162,9 +164,12 @@ export struct AppRoot {
   private settingsBackHandler: (() => boolean) | null = null;
   private devicesBackHandler: (() => boolean) | null = null;
 
-  private keyboardScanGeneration: number = 0;
+  private readonly keyboardScan: InputDeviceScan = new InputDeviceScan();
+  private deviceListenerRegistered: boolean = false;
   private readonly onInputDeviceChange = (_event: inputDevice.DeviceListener): void => {
-    this.refreshHardwareKeyboard();
+    if (this.deviceListenerRegistered) {
+      this.refreshHardwareKeyboard();
+    }
   };
 
   private readonly boundBackHandler: () => boolean = (): boolean => this.handleBackPress();
@@ -240,8 +245,6 @@ export struct AppRoot {
   }
 
   aboutToAppear(): void {
-    inputDevice.on('change', this.onInputDeviceChange);
-    this.refreshHardwareKeyboard();
     activeBackPressHandler = this.boundBackHandler;
     activePageShowHandler = this.boundPageShowHandler;
     activePageHideHandler = this.boundPageHideHandler;
@@ -256,11 +259,26 @@ export struct AppRoot {
     applyThemeMode(this.store.themeMode);
     this.env.syncFromStorage();
     this.syncWindowChrome();
+
+    try {
+      inputDevice.on('change', this.onInputDeviceChange);
+      this.deviceListenerRegistered = true;
+    } catch {
+      // Enumeration on page show remains available without hotplug notifications.
+    }
+    this.refreshHardwareKeyboard();
   }
 
   aboutToDisappear(): void {
-    inputDevice.off('change', this.onInputDeviceChange);
-    this.keyboardScanGeneration++;
+    this.keyboardScan.invalidate();
+    if (this.deviceListenerRegistered) {
+      this.deviceListenerRegistered = false;
+      try {
+        inputDevice.off('change', this.onInputDeviceChange);
+      } catch {
+        // Continue page teardown if the input service is unavailable.
+      }
+    }
     if (activeBackPressHandler === this.boundBackHandler) {
       activeBackPressHandler = null;
     }
@@ -319,24 +337,26 @@ export struct AppRoot {
     this.syncWindowChrome();
   }
 
-  private async refreshHardwareKeyboard(): Promise<void> {
-    const generation = ++this.keyboardScanGeneration;
-    let ids: number[];
-    try {
-      ids = await inputDevice.getDeviceList();
-    } catch {
-      return;
-    }
-    if (generation !== this.keyboardScanGeneration) {
-      return;
-    }
-    this.hasHardwareKeyboard = ids.some((id: number): boolean => {
-      try {
-        return inputDevice.getKeyboardTypeSync(id) === inputDevice.KeyboardType.ALPHABETIC_KEYBOARD &&
-          !inputDevice.getDeviceInfoSync(id).isVirtual;
-      } catch {
-        return false; // May be unplugged between enumeration and inspection.
-      }
+  private refreshHardwareKeyboard(): void {
+    this.keyboardScan.refresh(() => inputDevice.getDeviceList(), (id: number): InputDeviceCaps => {
+      const info = inputDevice.getDeviceInfoSync(id);
+      return {
+        keyboardType: inputDevice.getKeyboardTypeSync(id),
+        hasKeyboardSource: info.sources.includes('keyboard'),
+        hasJoystickSource: info.sources.includes('joystick'),
+        isVirtual: deviceInfo.sdkApiVersion >= 23 && info.isVirtual === true,
+      };
+    }, (devices: InputDevices): void => {
+      const gamepad = this.store.getGamepadController();
+      this.inputDevices.forEach((old: InputDeviceCaps, id: number): void => {
+        if (gamepad !== null && old.hasJoystickSource && !old.isVirtual) {
+          const next = devices.get(id);
+          if (next === undefined || next.isVirtual || !next.hasJoystickSource) {
+            gamepad.onDeviceRemoved(id);
+          }
+        }
+      });
+      this.inputDevices = devices;
     });
   }
 
@@ -352,6 +372,7 @@ export struct AppRoot {
   }
 
   private handlePageShow(): void {
+    this.refreshHardwareKeyboard();
     this.store.onWindowFocusChanged(true);
     this.syncPhoneDisplaySpec();
     this.syncWindowChrome();
@@ -983,7 +1004,10 @@ export struct AppRoot {
         Stack() {
           FullscreenScreen({
             hostWindow: getActiveWindow(),
-            hasHardwareKeyboard: this.hasHardwareKeyboard,
+            inputDevices: this.inputDevices,
+            appModalVisible: this.store.createDisplayOpen || this.store.sharedItems !== null ||
+              this.store.previewTextItem !== null || this.incomingAskDevice !== null ||
+              (this.confirmOffer !== null && this.confirmOfferDevice !== null),
             backdrop: this.overlayBackdrop,
             onExitToHub: () => this.handleExitFullscreenToHub(),
             onDisconnect: () => this.handleDisconnectToDevices(),

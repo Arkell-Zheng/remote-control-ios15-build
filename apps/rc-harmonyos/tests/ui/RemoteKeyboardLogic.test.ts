@@ -5,13 +5,11 @@ import {
   CUSTOM_KEY_CHOICES,
   DEFAULT_MORPH_KEY_IDS,
   DirectImeConnections,
-  KEYBOARD_TYPE_ALPHABETIC,
-  KEYBOARD_TYPE_NONE,
-  KEYBOARD_TYPE_NON_ALPHABETIC,
-  KEYCODE_BACK,
-  KEYCODE_DEL,
-  KEYCODE_VOLUME_DOWN,
-  KEY_FLAG_SOFT_KEYBOARD,
+  desktopKeyRoute,
+  DesktopKeyRoute,
+  hasTypingKeyboard,
+  InputDeviceScan,
+  OhosKeyboardType,
   KEY_REPEAT_INITIAL_DELAY_MS,
   KeyBarModState,
   MODIFIER_LOCK_WINDOW_MS,
@@ -20,11 +18,10 @@ import {
   computeDraftDeleteRange,
   keyRepeatIntervalMs,
   selectedRangeForDeleteSurrounding,
-  shouldForwardHardwareKeyToRemote,
   shouldHandleMouseBackKey,
   shouldSkipRedundantDirectImeShow,
 } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
-import type { CustomKeyChoice, MorphShortcutDef } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
+import type { CustomKeyChoice, InputDeviceCaps, InputDevices, MorphShortcutDef } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
 
 test('ui/RemoteKeyboardLogicTest.discardingCompositionRetiresConnectionBeforeItsDelayedWorkCanReachNewField', () => {
   const connections = new DirectImeConnections();
@@ -76,60 +73,87 @@ test('ui/RemoteKeyboardLogicTest.redundantDirectImeShowIsSkippedOnlyWhenImeIsVis
   assert.equal(shouldSkipRedundantDirectImeShow(false, false), false);
 });
 
-test('ui/RemoteKeyboardLogicTest.hardwareKeyDispatchRejectsSoftKeyboardDeviceZeroAndFocusedEditText', () => {
-  // Real external hardware keyboard in fullscreen with no EditText focused -> forward.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, true, 0, KEYCODE_DEL),
-    true,
-  );
-  // Draft EditText holds focus -> never steal Backspace or typing from local draft.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, true, 5, true, false, true, 0, KEYCODE_DEL),
-    false,
-  );
-  // OEM IME 5/6-arg KeyEvent uses deviceId = 0 -> never hijack even if device 0 is non-virtual.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 0, true, false, true, 0, KEYCODE_DEL),
-    false,
-  );
-  // Soft keyboard flag set -> never hijack.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, true, KEY_FLAG_SOFT_KEYBOARD, KEYCODE_DEL),
-    false,
-  );
-  // Virtual device or non-keyboard source -> never hijack.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, -1, true, true, true, 0, KEYCODE_DEL),
-    false,
-  );
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, false, 0, KEYCODE_DEL),
-    false,
-  );
-  // External / alphabetic keyboard KEYCODE_BACK (tablet keyboards mapping Esc -> Back) forwards as ESC.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, true, 0, KEYCODE_BACK, true),
-    true,
-  );
-  // Built-in non-alphabetic tablet Back / Volume keys remain local.
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, true, 0, KEYCODE_BACK, false),
-    false,
-  );
-  assert.equal(
-    shouldForwardHardwareKeyToRemote(true, false, 5, true, false, true, 0, KEYCODE_VOLUME_DOWN, true),
-    false,
-  );
+function caps(type: number, keyboard = false, joystick = false, virtual = false): InputDeviceCaps {
+  return { keyboardType: type, hasKeyboardSource: keyboard, hasJoystickSource: joystick, isVirtual: virtual };
+}
+
+const alphabetic = caps(OhosKeyboardType.Alphabetic);
+const keypad = caps(OhosKeyboardType.Digital);
+const joystick = caps(OhosKeyboardType.Unknown, false, true);
+const composite = caps(OhosKeyboardType.Unknown, true, true);
+
+test('typing hints use the snapshot, not every key-capable device', () => {
+  for (const [device, expected] of [
+    [alphabetic, true], [caps(OhosKeyboardType.Unknown, true), true],
+    [keypad, false], [joystick, false], [composite, false], [caps(0), false],
+    [caps(4, true), false], [caps(5, true), false], [caps(2, true, false, true), false],
+  ] as const) {
+    assert.equal(hasTypingKeyboard(new Map([[0, device]])), expected);
+  }
+  assert.equal(hasTypingKeyboard(new Map()), false);
+});
+
+test('keyboard IDs including zero accept mapped keys from Keyboard or Unknown, but never other devices', () => {
+  const devices: InputDevices = new Map([[0, alphabetic], [7, keypad], [12, caps(2, true, false, true)]]);
+  for (const source of ['Keyboard', 'Unknown']) {
+    const route = (id: number, scan: number) =>
+      desktopKeyRoute(devices.get(id), source === 'Keyboard', source === 'Unknown', scan, null);
+    assert.equal(route(0, 0x1e), DesktopKeyRoute.Keyboard);
+    assert.equal(route(7, 0x4f), DesktopKeyRoute.Keyboard);
+    assert.equal(route(12, 0x1e), DesktopKeyRoute.Local); // known virtual IME
+    assert.equal(route(77, 0x1e), DesktopKeyRoute.Local); // missing, including synthetic events
+    assert.equal(route(0, 0), DesktopKeyRoute.Local);
+  }
+  devices.delete(7);
+  assert.equal(desktopKeyRoute(devices.get(7), true, false, 0x4f, null), DesktopKeyRoute.Local);
+  assert.equal(desktopKeyRoute(caps(1), true, false, 0x1e, null), DesktopKeyRoute.Local);
+});
+
+test('arrows have exactly one owner; an ambiguous composite D-pad never leaks to either channel', () => {
+  for (const [scan, button] of [[Scan.UP, 19], [Scan.DOWN, 20], [Scan.LEFT, 21], [Scan.RIGHT, 22]]) {
+    assert.equal(desktopKeyRoute(alphabetic, false, true, scan, button), DesktopKeyRoute.Keyboard);
+    assert.equal(desktopKeyRoute(joystick, false, true, scan, button), DesktopKeyRoute.Gamepad);
+    assert.equal(desktopKeyRoute(composite, true, false, scan, button), DesktopKeyRoute.Keyboard);
+    assert.equal(desktopKeyRoute(composite, false, true, scan, button), DesktopKeyRoute.Local);
+  }
+  assert.equal(desktopKeyRoute(composite, false, true, 0x1e, null), DesktopKeyRoute.Keyboard);
+  assert.equal(desktopKeyRoute(composite, false, true, 0, 109), DesktopKeyRoute.Gamepad);
+  assert.equal(desktopKeyRoute(alphabetic, false, true, 0, 109), DesktopKeyRoute.Local);
+});
+
+test('hotplug publishes only the newest scan, skips failed devices and clears on list failure', async () => {
+  const scan = new InputDeviceScan();
+  let devices: InputDevices = new Map();
+  const publish = (next: InputDevices): void => { devices = next; };
+  let finishOld!: (ids: number[]) => void;
+  const stale = scan.refresh(() => new Promise(resolve => { finishOld = resolve; }), () => joystick, publish);
+  await scan.refresh(async () => [0, 4, 8], id => {
+    if (id === 4) throw new Error('unplugged');
+    return id === 0 ? alphabetic : joystick;
+  }, publish);
+  finishOld([42]);
+  await stale;
+  assert.deepEqual([...devices.keys()], [0, 8]);
+  assert.equal(hasTypingKeyboard(devices), true);
+  await scan.refresh(async () => [8], () => joystick, publish);
+  assert.equal(devices.has(0), false);
+  assert.equal(hasTypingKeyboard(devices), false);
+  await scan.refresh(async () => { throw new Error('enumeration unavailable'); }, () => alphabetic, publish);
+  assert.equal(devices.size, 0);
+  const disposed = scan.refresh(async () => [0], () => alphabetic, publish);
+  scan.invalidate();
+  await disposed;
+  assert.equal(devices.size, 0);
 });
 
 test('ui/RemoteKeyboardLogicTest.mouseBackSideButtonRejectsComboDongleAndEscScanCode', () => {
   // Pure mouse side-button (non-alphabetic, scanCode != 1) -> handled as mouse back/right-click.
-  assert.equal(shouldHandleMouseBackKey(275, KEYBOARD_TYPE_NONE), true);
-  assert.equal(shouldHandleMouseBackKey(158, KEYBOARD_TYPE_NON_ALPHABETIC), true);
+  assert.equal(shouldHandleMouseBackKey(275, 0), true);
+  assert.equal(shouldHandleMouseBackKey(158, OhosKeyboardType.Unknown), true);
   // Combo keyboard+mouse dongle (alphabetic) -> must fall through to keyboard Esc forwarding.
-  assert.equal(shouldHandleMouseBackKey(158, KEYBOARD_TYPE_ALPHABETIC), false);
+  assert.equal(shouldHandleMouseBackKey(158, OhosKeyboardType.Alphabetic), false);
   // Hardware Esc scanCode == 1 -> never treated as mouse right-click.
-  assert.equal(shouldHandleMouseBackKey(1, KEYBOARD_TYPE_NONE), false);
+  assert.equal(shouldHandleMouseBackKey(1, 0), false);
 });
 
 test('ui/RemoteKeyboardLogicTest.computeDraftDeleteRangeHandlesCursorSelectionEmojiAndInvalidSelection', () => {

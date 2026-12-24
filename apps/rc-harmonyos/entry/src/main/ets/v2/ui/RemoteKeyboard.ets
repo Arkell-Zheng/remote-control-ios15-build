@@ -1,17 +1,17 @@
 import { window } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
+import { harmonyKeyCodeToGamepad } from '../input/GamepadController';
 import {
   charToScan,
-  computeDraftDeleteRange,
+  desktopKeyRoute,
+  DesktopKeyRoute,
   DirectImeConnections,
-  KEYBOARD_TYPE_ALPHABETIC,
+  InputDevices,
   MORPH_DRAFT_SENTINEL,
   Scan,
-  shouldForwardHardwareKeyToRemote,
 } from './RemoteKeyboardLogic';
 
 const FOCUS_REASSERT_DELAY_MS: number = 80;
-const ENTER_DEBOUNCE_MS: number = 70;
 const DEFAULT_DIRECT_IME_INPUT_ID: string = 'rc_v2_direct_ime_input';
 
 /**
@@ -139,50 +139,23 @@ export function harmonyKeyCodeToScan(keyCode: number): number {
   }
 }
 
-/**
- * Intercepts a physical hardware keyboard `KeyEvent` in fullscreen and forwards it to the remote host.
- * Returns `true` if the event was consumed and sent as a remote key scan code.
- */
-export function handleRemoteHardwareKeyEvent(
-  event: KeyEvent,
-  isFullscreen: boolean,
-  editTextFocused: boolean,
-  onSendKey: (scan: number, down: boolean) => void,
-): boolean {
-  const isHardwareSource: boolean = event.keySource === KeySource.Keyboard;
-  const deviceId: number = event.deviceId;
-  const isVolumeKey: boolean =
-    event.keyCode === KeyCode.KEYCODE_VOLUME_UP || event.keyCode === KeyCode.KEYCODE_VOLUME_DOWN;
-  if (isVolumeKey) {
+/** Dispatch at most one channel. System keys have neither a scan nor a button mapping. */
+export function dispatchDesktopKey(event: KeyEvent, devices: InputDevices,
+  onKey: (scan: number, down: boolean) => void,
+  onGamepad: (id: number, button: number, down: boolean) => boolean): boolean {
+  if (event.type !== KeyType.Down && event.type !== KeyType.Up) {
     return false;
   }
-  const shouldForward: boolean = shouldForwardHardwareKeyToRemote(
-    isFullscreen,
-    editTextFocused,
-    deviceId,
-    deviceId > 0,
-    false,
-    isHardwareSource,
-    0,
-    event.keyCode,
-    KEYBOARD_TYPE_ALPHABETIC > 0,
-  );
-  if (!shouldForward) {
-    return false;
-  }
-  const scan: number = harmonyKeyCodeToScan(event.keyCode);
-  if (scan === 0) {
-    return false;
-  }
-  if (event.type === KeyType.Down) {
-    onSendKey(scan, true);
+  const scan = harmonyKeyCodeToScan(event.keyCode);
+  const button = harmonyKeyCodeToGamepad(event.keyCode);
+  const route = desktopKeyRoute(devices.get(event.deviceId), event.keySource === KeySource.Keyboard,
+    event.keySource === KeySource.Unknown, scan, button);
+  const down = event.type === KeyType.Down;
+  if (route === DesktopKeyRoute.Keyboard) {
+    onKey(scan, down);
     return true;
   }
-  if (event.type === KeyType.Up) {
-    onSendKey(scan, false);
-    return true;
-  }
-  return false;
+  return route === DesktopKeyRoute.Gamepad && button !== null && onGamepad(event.deviceId, button, down);
 }
 
 /**
@@ -204,7 +177,6 @@ export struct RemoteDirectImeSink {
   @Param hostWindow: window.Window | undefined = undefined;
 
   @Event onCommitText: (text: string, withEnter: boolean) => void = () => {};
-  @Event onHardwareKeyEvent: (event: KeyEvent) => boolean = (_event: KeyEvent): boolean => false;
   @Event onKey: (scan: number) => void = () => {};
   @Event onModifierChordText: (text: string) => void = () => {};
   @Event onFocused: () => void = () => {};
@@ -223,7 +195,7 @@ export struct RemoteDirectImeSink {
   private nextFrameFocusTimer: number = -1;
   private refocusTimer: number = -1;
   private lastKeyboardHeightVp: number = 0;
-  private lastImeEnterMs: number = 0;
+  private composing: boolean = false;
   private isDisposed: boolean = false;
 
   private readonly keyboardHeightListener = (heightPx: number): void => {
@@ -239,7 +211,7 @@ export struct RemoteDirectImeSink {
     this.lastKeyboardHeightVp = heightVp;
     this.onImeHeightChange(heightVp);
 
-    if (prevHeight > 0 && heightVp <= 0 && this.effectivelyActive) {
+    if (prevHeight > 0 && heightVp <= 0 && this.effectivelyActive && !this.hasHardwareKeyboard) {
       this.onImeHiddenByUser();
     }
   };
@@ -249,7 +221,7 @@ export struct RemoteDirectImeSink {
     return this.active && !this.suspendDirectIme;
   }
 
-  @Monitor('active', 'suspendDirectIme', 'hasHardwareKeyboard', 'showToken')
+  @Monitor('active', 'suspendDirectIme', 'showToken')
   onActivationChanged(): void {
     if (this.effectivelyActive) {
       this.resetToSentinel(true);
@@ -407,6 +379,7 @@ export struct RemoteDirectImeSink {
   }
 
   private resetToSentinel(force: boolean): void {
+    this.composing = false;
     if (force || this.buffer !== MORPH_DRAFT_SENTINEL) {
       this.suppressResetChange = true;
       this.buffer = MORPH_DRAFT_SENTINEL;
@@ -435,38 +408,10 @@ export struct RemoteDirectImeSink {
     }
   }
 
-  private flushPendingAndEnter(): void {
-    if (!this.effectivelyActive) {
-      return;
-    }
-    const now: number = Date.now();
-    if (now - this.lastImeEnterMs < ENTER_DEBOUNCE_MS) {
-      return;
-    }
-    this.lastImeEnterMs = now;
-    const pending: string = this.stripSentinel(this.buffer);
-    if (pending.length > 0) {
-      this.resetToSentinel(true);
-      this.onCommitText(pending, true);
-    } else {
+  private submitEnter(): void {
+    if (this.effectivelyActive && !this.composing) {
       this.onKey(Scan.ENTER);
-      this.resetToSentinel(true);
     }
-  }
-
-  private deleteComposingLocally(forward: boolean): boolean {
-    const clean: string = this.stripSentinel(this.buffer);
-    if (clean.length === 0) {
-      return false;
-    }
-    const span = computeDraftDeleteRange(clean, clean.length, clean.length, forward);
-    if (span === null) {
-      return false;
-    }
-    const next: string = clean.substring(0, span.start) + clean.substring(span.end);
-    this.buffer = MORPH_DRAFT_SENTINEL + next;
-    this.placeCaretAtEnd();
-    return true;
   }
 
   private handleTextChange(value: string, previewText?: PreviewText): void {
@@ -480,7 +425,8 @@ export struct RemoteDirectImeSink {
     }
 
     // Hold off committing while Chinese IME composition (Pinyin / Wubi / Cangjie) is active.
-    if (previewText !== undefined && previewText.value.length > 0) {
+    this.composing = previewText !== undefined && previewText.value.length > 0;
+    if (this.composing) {
       this.buffer = value;
       return;
     }
@@ -513,48 +459,15 @@ export struct RemoteDirectImeSink {
     this.resetToSentinel(true);
   }
 
-  private handleSpecialKey(event: KeyEvent): boolean {
-    if (!this.effectivelyActive) {
+  private handleSystemBack(event: KeyEvent): boolean {
+    if (!this.effectivelyActive || event.keyCode !== KeyCode.KEYCODE_BACK) {
       return false;
     }
-    if (event.keyCode === KeyCode.KEYCODE_BACK) {
-      if (event.type === KeyType.Down) {
-        return true;
-      }
-      if (event.type === KeyType.Up) {
-        this.onBackPressedPreIme();
-        return true;
-      }
-      return false;
+    if (event.type === KeyType.Up) {
+      this.onBackPressedPreIme();
+      return true;
     }
-    if (event.type !== KeyType.Down) {
-      return false;
-    }
-    switch (event.keyCode) {
-      case KeyCode.KEYCODE_DEL:
-        if (!this.deleteComposingLocally(false)) {
-          this.onKey(Scan.BACKSPACE);
-          this.resetToSentinel(true);
-        }
-        return true;
-      case KeyCode.KEYCODE_FORWARD_DEL:
-        if (!this.deleteComposingLocally(true)) {
-          this.onKey(Scan.DELETE);
-        }
-        return true;
-      case KeyCode.KEYCODE_ENTER:
-      case KeyCode.KEYCODE_NUMPAD_ENTER:
-        this.flushPendingAndEnter();
-        return true;
-      case KeyCode.KEYCODE_ESCAPE:
-        this.onKey(Scan.ESC);
-        return true;
-      case KeyCode.KEYCODE_TAB:
-        this.onKey(Scan.TAB);
-        return true;
-      default:
-        return false;
-    }
+    return event.type === KeyType.Down;
   }
 
   build() {
@@ -588,15 +501,10 @@ export struct RemoteDirectImeSink {
       .onChange((value: string, previewText?: PreviewText) => {
         this.handleTextChange(value, previewText);
       })
-      .onKeyPreIme((event: KeyEvent): boolean => {
-        return (this.effectivelyActive && this.onHardwareKeyEvent(event)) || this.handleSpecialKey(event);
-      })
-      .onKeyEvent((event: KeyEvent) => {
-        this.handleSpecialKey(event);
-      })
+      .onKeyPreIme((event: KeyEvent): boolean => this.handleSystemBack(event))
       .onSubmit((_enterKey: EnterKeyType, event: SubmitEvent) => {
         event.keepEditableState();
-        this.flushPendingAndEnter();
+        this.submitEnter();
       })
   }
 }

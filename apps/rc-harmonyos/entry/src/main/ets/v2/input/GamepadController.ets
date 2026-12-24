@@ -1,3 +1,4 @@
+import { KeyCode } from '@kit.InputKit';
 import { GamepadState } from '../model/Models';
 import {
   GamepadKeyCode,
@@ -94,16 +95,8 @@ export class GamepadController {
     return consumed;
   }
 
-  onArkKeyEvent(event: KeyEvent, deviceId: number = 0): boolean {
-    if (event.keySource === KeySource.Keyboard && event.keyCode >= 2012 && event.keyCode <= 2015) {
-      return false;
-    }
-    const mapped = this.mapOhosKeyCode(event.keyCode);
-    if (mapped === null) {
-      return false;
-    }
-    const isDown = event.type === KeyType.Down;
-    return this.onKey(deviceId, GamepadSource.SOURCE_GAMEPAD, mapped, isDown, false);
+  onRoutedKey(deviceId: number, button: number, down: boolean): boolean {
+    return this.onKey(deviceId, GamepadSource.SOURCE_GAMEPAD, button, down);
   }
 
   onAxes(sources: number, input: GamepadAxesInput): boolean {
@@ -199,46 +192,46 @@ export class GamepadController {
       this.flushTimerId = null;
     }
   }
+}
 
-  /** Maps HarmonyOS KeyCode values (2012..2015 D-pad, 2301..2315 gamepad buttons) to canonical GamepadKeyCode. */
-  private mapOhosKeyCode(keyCode: number): number | null {
-    switch (keyCode) {
-      case 2012:
-        return GamepadKeyCode.KEYCODE_DPAD_UP;
-      case 2013:
-        return GamepadKeyCode.KEYCODE_DPAD_DOWN;
-      case 2014:
-        return GamepadKeyCode.KEYCODE_DPAD_LEFT;
-      case 2015:
-        return GamepadKeyCode.KEYCODE_DPAD_RIGHT;
-      case 2301:
-        return GamepadKeyCode.KEYCODE_BUTTON_A;
-      case 2302:
-        return GamepadKeyCode.KEYCODE_BUTTON_B;
-      case 2304:
-        return GamepadKeyCode.KEYCODE_BUTTON_X;
-      case 2305:
-        return GamepadKeyCode.KEYCODE_BUTTON_Y;
-      case 2307:
-        return GamepadKeyCode.KEYCODE_BUTTON_L1;
-      case 2308:
-        return GamepadKeyCode.KEYCODE_BUTTON_R1;
-      case 2309:
-        return GamepadKeyCode.KEYCODE_BUTTON_L2;
-      case 2310:
-        return GamepadKeyCode.KEYCODE_BUTTON_R2;
-      case 2311:
-        return GamepadKeyCode.KEYCODE_BUTTON_THUMBL;
-      case 2312:
-        return GamepadKeyCode.KEYCODE_BUTTON_THUMBR;
-      case 2313:
-        return GamepadKeyCode.KEYCODE_BUTTON_START;
-      case 2314:
-        return GamepadKeyCode.KEYCODE_BUTTON_SELECT;
-      case 2315:
-        return GamepadKeyCode.KEYCODE_BUTTON_MODE;
-      default:
-        return null;
-    }
+export function harmonyKeyCodeToGamepad(keyCode: number): number | null {
+  switch (keyCode) {
+    case KeyCode.KEYCODE_DPAD_UP:
+      return GamepadKeyCode.KEYCODE_DPAD_UP;
+    case KeyCode.KEYCODE_DPAD_DOWN:
+      return GamepadKeyCode.KEYCODE_DPAD_DOWN;
+    case KeyCode.KEYCODE_DPAD_LEFT:
+      return GamepadKeyCode.KEYCODE_DPAD_LEFT;
+    case KeyCode.KEYCODE_DPAD_RIGHT:
+      return GamepadKeyCode.KEYCODE_DPAD_RIGHT;
+    // Match the SDK's BUTTON_* event codes without referencing the API 15 enum members.
+    case 2301:
+      return GamepadKeyCode.KEYCODE_BUTTON_A;
+    case 2302:
+      return GamepadKeyCode.KEYCODE_BUTTON_B;
+    case 2304:
+      return GamepadKeyCode.KEYCODE_BUTTON_X;
+    case 2305:
+      return GamepadKeyCode.KEYCODE_BUTTON_Y;
+    case 2307:
+      return GamepadKeyCode.KEYCODE_BUTTON_L1;
+    case 2308:
+      return GamepadKeyCode.KEYCODE_BUTTON_R1;
+    case 2309:
+      return GamepadKeyCode.KEYCODE_BUTTON_L2;
+    case 2310:
+      return GamepadKeyCode.KEYCODE_BUTTON_R2;
+    case 2311:
+      return GamepadKeyCode.KEYCODE_BUTTON_SELECT;
+    case 2312:
+      return GamepadKeyCode.KEYCODE_BUTTON_START;
+    case 2313:
+      return GamepadKeyCode.KEYCODE_BUTTON_MODE;
+    case 2314:
+      return GamepadKeyCode.KEYCODE_BUTTON_THUMBL;
+    case 2315:
+      return GamepadKeyCode.KEYCODE_BUTTON_THUMBR;
+    default:
+      return null;
   }
 }
