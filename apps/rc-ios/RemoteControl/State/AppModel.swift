@@ -394,7 +394,7 @@ final class AppModel: ObservableObject {
         if changed { shortcutCatalog = next; next.save() }
         if changed || !hasDeviceSnapshot {
             RemoteControlSpotlight.update(next.computers)
-            RemoteControlShortcuts.updateAppShortcutParameters()
+            if #available(iOS 16.0, *) { RemoteControlShortcuts.updateAppShortcutParameters() }
         }
         hasDeviceSnapshot = true
         advanceShortcut()

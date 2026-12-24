@@ -5,6 +5,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 /// Can be queried by Shortcuts without constructing the app model or starting the network engine.
+@available(iOS 16.0, *)
 struct RememberedComputerEntity: AppEntity {
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "已记住的电脑")
     static let defaultQuery = RememberedComputerQuery()
@@ -13,6 +14,7 @@ struct RememberedComputerEntity: AppEntity {
     var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(name)") }
 }
 
+@available(iOS 16.0, *)
 struct RememberedComputerQuery: EntityStringQuery {
     private var computers: [RememberedComputerEntity] {
         ShortcutCatalog.load().computers.map { RememberedComputerEntity(id: $0.link, name: $0.name) }
@@ -36,6 +38,7 @@ final class ShortcutInbox: ObservableObject {
     @Published var request: ShortcutLaunchRequest?
 }
 
+@available(iOS 16.0, *)
 struct OpenRememberedComputerIntent: AppIntent {
     static let title: LocalizedStringResource = "打开已记住的电脑"
     static let openAppWhenRun = true
@@ -48,6 +51,7 @@ struct OpenRememberedComputerIntent: AppIntent {
     }
 }
 
+@available(iOS 16.0, *)
 struct RestoreRecentWorkspaceIntent: AppIntent {
     static let title: LocalizedStringResource = "恢复最近工作区"
     static let openAppWhenRun = true
@@ -63,6 +67,7 @@ struct RestoreRecentWorkspaceIntent: AppIntent {
     }
 }
 
+@available(iOS 16.0, *)
 struct RemoteControlShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
