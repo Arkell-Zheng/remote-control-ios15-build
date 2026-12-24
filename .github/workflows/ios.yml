@@ -158,6 +158,11 @@ jobs:
       - name: Build RcCore & RcEasyTier xcframeworks (Rust engine)
         env:
           RC_EASYTIER_DIR: ${{ github.workspace }}/.easytier-src
+          # Local unsigned build: skip fat LTO so the Rust step finishes in minutes.
+          CARGO_PROFILE_IOS_DIST_LTO: "false"
+          CARGO_PROFILE_IOS_DIST_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA
