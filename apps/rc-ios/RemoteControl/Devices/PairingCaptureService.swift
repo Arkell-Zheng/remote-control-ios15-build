@@ -67,7 +67,10 @@ final class PairingCaptureService: NSObject, AVCaptureMetadataOutputObjectsDeleg
         defer { session.commitConfiguration() }
         session.addInput(input)
         if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
-        if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
+        // Multitasking camera access exists from iOS 16; earlier systems keep single-app capture.
+        if #available(iOS 16.0, *), session.isMultitaskingCameraAccessSupported {
+            session.isMultitaskingCameraAccessEnabled = true
+        }
 
         let metadata = AVCaptureMetadataOutput()
         guard session.canAddOutput(metadata) else { return false }

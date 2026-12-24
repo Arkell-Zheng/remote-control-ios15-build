@@ -99,28 +99,7 @@ struct KeyBar: View {
 
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
-            KeyBarTopRowLayout(spacing: Theme.Spacing.s, primaryMinWidth: Self.primaryMinWidth) {
-                ZStack {
-                    // Keep the field mounted so resigning focus can finish marked text.
-                    HStack(spacing: Theme.Spacing.s) {
-                        draftField
-                        if model.directIme {
-                            Button { tapKey(Scan.enter) } label: {
-                                Label(model.tr("发送回车", "Return"), systemImage: "return")
-                                    .labelStyle(.iconOnly)
-                                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
-                            }
-                            .disabled(isComposing)
-                        } else { sendButtons }
-                    }
-                    .opacity(pcKeyboardOpen ? 0 : 1)
-                    .allowsHitTesting(!pcKeyboardOpen)
-                    .accessibilityHidden(pcKeyboardOpen)
-                    if pcKeyboardOpen { keyRow }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                toggleButtons
-            }
+            topRow
             if pcKeyboardOpen {
                 if model.hostMac {
                     PcKeyboardView(
@@ -159,6 +138,43 @@ struct KeyBar: View {
         } message: {
             Text(draftSendErrorMessage)
         }
+    }
+
+    @ViewBuilder private var topRow: some View {
+        if #available(iOS 16.0, *) {
+            KeyBarTopRowLayout(spacing: Theme.Spacing.s, primaryMinWidth: Self.primaryMinWidth) {
+                primaryRowContent
+                toggleButtons
+            }
+        } else {
+            KeyBarTopRowFallback(spacing: Theme.Spacing.s, primaryMinWidth: Self.primaryMinWidth) {
+                primaryRowContent
+            } toggles: {
+                toggleButtons
+            }
+        }
+    }
+
+    private var primaryRowContent: some View {
+        ZStack {
+            // Keep the field mounted so resigning focus can finish marked text.
+            HStack(spacing: Theme.Spacing.s) {
+                draftField
+                if model.directIme {
+                    Button { tapKey(Scan.enter) } label: {
+                        Label(model.tr("发送回车", "Return"), systemImage: "return")
+                            .labelStyle(.iconOnly)
+                            .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+                    }
+                    .disabled(isComposing)
+                } else { sendButtons }
+            }
+            .opacity(pcKeyboardOpen ? 0 : 1)
+            .allowsHitTesting(!pcKeyboardOpen)
+            .accessibilityHidden(pcKeyboardOpen)
+            if pcKeyboardOpen { keyRow }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var draftField: some View {
@@ -213,23 +229,32 @@ struct KeyBar: View {
     }
 
     // Keep both send actions reachable in narrow windows without forcing Return.
-    private var sendButtons: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.s) {
-                sendButton
-                returnButton
+    @ViewBuilder private var sendButtons: some View {
+        if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Spacing.s) {
+                    sendButton
+                    returnButton
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                sendOptionsMenu
             }
-            .fixedSize(horizontal: true, vertical: false)
-            Menu {
-                Button("只发送文字", action: sendTyped)
-                    .disabled(draft.isEmpty || isComposing)
-                Button(draft.isEmpty ? "发送回车" : "发送并回车", action: sendWithEnter)
-                    .disabled(isComposing)
-            } label: {
-                Label("发送选项", systemImage: "paperplane")
-                    .labelStyle(.iconOnly)
-                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
-            }
+        } else {
+            // iOS 15: the compact menu always offers both send actions.
+            sendOptionsMenu
+        }
+    }
+
+    private var sendOptionsMenu: some View {
+        Menu {
+            Button("只发送文字", action: sendTyped)
+                .disabled(draft.isEmpty || isComposing)
+            Button(draft.isEmpty ? "发送回车" : "发送并回车", action: sendWithEnter)
+                .disabled(isComposing)
+        } label: {
+            Label("发送选项", systemImage: "paperplane")
+                .labelStyle(.iconOnly)
+                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
         }
     }
 
@@ -287,11 +312,10 @@ struct KeyBar: View {
         }
     }
 
-    /// Named, not just an arrow, so the full keyboard is easy to find; the name drops in narrow windows.
-    private var pcKeyboardButton: some View {
-        Button(action: togglePcKeyboard) {
-            // Each label keeps its ideal width, so a window too narrow for the full name falls
-            // back to PC instead of truncating it.
+    /// Each label keeps its ideal width, so a window too narrow for the full name falls
+    /// back to PC instead of truncating it.
+    @ViewBuilder private var pcKeyboardLabel: some View {
+        if #available(iOS 16.0, *) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                     Text("电脑键盘")
@@ -303,6 +327,18 @@ struct KeyBar: View {
                     .padding(.horizontal, Theme.Spacing.s)
                     .fixedSize()
             }
+        } else {
+            // iOS 15: no width measurement; use the short name that always fits.
+            Text(model.hostShortName)
+                .padding(.horizontal, Theme.Spacing.s)
+                .fixedSize()
+        }
+    }
+
+    /// Named, not just an arrow, so the full keyboard is easy to find; the name drops in narrow windows.
+    private var pcKeyboardButton: some View {
+        Button(action: togglePcKeyboard) {
+            pcKeyboardLabel
             .font(Font.subheadline.weight(.semibold))
             .foregroundStyle(pcKeyboardOpen ? Color.accentColor : Color.primary)
             .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
@@ -347,7 +383,7 @@ struct KeyBar: View {
     }
 
     private var keyRow: some View {
-        ScrollView(.horizontal) {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 if !pcKeyboardOpen {
                     Button {
@@ -388,7 +424,6 @@ struct KeyBar: View {
                 }
             }
         }
-        .scrollIndicators(.hidden)
     }
 
     /// Hairline between key clusters.

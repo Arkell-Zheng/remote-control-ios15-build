@@ -1,6 +1,4 @@
 import Darwin
-import PhotosUI
-import QuickLook
 import SwiftUI
 
 struct FileOffer: Decodable, Identifiable {
@@ -55,7 +53,10 @@ final class FileTransfers: ObservableObject {
     private var uploads: [String: [PickedFile]] = [:]
     private var albumImport: Task<Void, Never>?
     private let bridge = RcBridge.shared
-    private static let downloads = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true)
+    private static let downloads: URL = {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return documents.appendingPathComponent("RemoteControl", isDirectory: true)
+    }()
     private let partialCleanup = Task.detached(priority: .utility) { [directory = FileTransfers.downloads] in
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path) else { return }
@@ -140,18 +141,13 @@ final class FileTransfers: ObservableObject {
         }
     }
 
-    func send(to peer: String, urls: [URL] = [], photos: [PhotosPickerItem] = [], model: AppModel) {
+    /// `picked` are temporary copies from `PhotoPicker15`; `urls` are copied here.
+    func send(to peer: String, urls: [URL] = [], picked: [PickedFile] = [], model: AppModel) {
         Task { @MainActor in
-            var copies: [PickedFile] = []
+            var copies: [PickedFile] = picked
             do {
                 for url in urls {
                     let copy = try await Task.detached { try PickedFile(copying: url) }.value
-                    copies.append(copy)
-                }
-                for item in photos {
-                    guard let copy = try await item.loadTransferable(type: PickedFile.self) else {
-                        throw CocoaError(.fileReadUnknown)
-                    }
                     copies.append(copy)
                 }
                 guard !copies.isEmpty else { return }
@@ -267,12 +263,12 @@ struct FileInbox: View {
                             Button(url.lastPathComponent) { preview = url }
                         }
                     }
-                    ShareLink(items: files.received) { Image(systemName: "square.and.arrow.up") }
+                    FileShareButton(urls: files.received) { Image(systemName: "square.and.arrow.up") }
                     Button { files.received = [] } label: { Image(systemName: "xmark") }
                 }
             }
         }
-        .quickLookPreview($preview)
+        .filePreview($preview)
     }
 }
 

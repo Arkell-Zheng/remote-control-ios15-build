@@ -90,7 +90,7 @@ struct HubView: View {
         }
         .background(Theme.Colors.canvas.ignoresSafeArea())
         .sheet(isPresented: $showingMonitorManagement, onDismiss: managementDismissed) {
-            NavigationStack {
+            NavigationContainer {
                 Form {
                     SessionMonitorSection(model: model, onSelect: hideManagement, onCreate: createDisplay)
                         .disabled(model.phase != .connected)
@@ -167,7 +167,7 @@ struct HubView: View {
                 .padding(.top, 4)
         } else {
             ScrollViewReader { proxy in
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     LazyVGrid(columns: gridColumns(layout.columns), spacing: HubLayout.cardGap) {
                         ForEach(orderedWindows) { w in
                             WindowCard(
@@ -185,7 +185,6 @@ struct HubView: View {
                     .padding(.bottom, 4)
                     .animation(reduceMotion ? nil : Theme.Motion.gentle, value: pinnedApp)
                 }
-                .scrollIndicators(.hidden)
                 .onChange(of: pinnedApp) { _ in
                     if let first = orderedWindows.first {
                         withAnimation(reduceMotion ? nil : Theme.Motion.gentle) { proxy.scrollTo(first.hwnd, anchor: .top) }
@@ -348,8 +347,13 @@ struct MonitorPill: View {
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {
             if model.monitors.count > 1 {
-                ViewThatFits(in: .horizontal) {
-                    picker.pickerStyle(.segmented).fixedSize()
+                if #available(iOS 16.0, *) {
+                    ViewThatFits(in: .horizontal) {
+                        picker.pickerStyle(.segmented).fixedSize()
+                        picker.pickerStyle(.menu)
+                    }
+                } else {
+                    // iOS 15: the menu picker always fits.
                     picker.pickerStyle(.menu)
                 }
             }
@@ -470,9 +474,18 @@ struct HubDesktopTile: View {
             Color(red: 0.05, green: 0.05, blue: 0.063).opacity(0.78)
             VStack(spacing: 10) {
                 if model.hasNoDisplay {
-                    ViewThatFits(in: .vertical) {
-                        NoDisplayHintContent(model: model).fixedSize(horizontal: false, vertical: true)
-                        ScrollView { NoDisplayHintContent(model: model) }
+                    if #available(iOS 16.0, *) {
+                        ViewThatFits(in: .vertical) {
+                            NoDisplayHintContent(model: model).fixedSize(horizontal: false, vertical: true)
+                            ScrollView { NoDisplayHintContent(model: model) }
+                        }
+                    } else {
+                        GeometryReader { geo in
+                            ScrollView {
+                                NoDisplayHintContent(model: model)
+                                    .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                            }
+                        }
                     }
                 } else {
                     connectionOverlayContent

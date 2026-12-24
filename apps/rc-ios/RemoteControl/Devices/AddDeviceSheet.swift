@@ -13,23 +13,41 @@ struct AddDeviceSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             Form {
                 Section {
                     Button { showScanner = true } label: {
                         Label("扫描二维码", systemImage: "qrcode.viewfinder")
                     }
                     .disabled(model.pasteBusy || model.pasteFeedback?.ok == true)
-                    TextField("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", text: $code, axis: .vertical)
-                        .lineLimit(3...6)
+                    Group {
+                        if #available(iOS 16.0, *) {
+                            TextField("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", text: $code, axis: .vertical)
+                                .lineLimit(3...6)
+                        } else {
+                            // iOS 15: single-line field; multi-line paste is split across the Group.
+                            TextField("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", text: $code)
+                        }
+                    }
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .font(.system(.body, design: .monospaced))
-                    PasteButton(payloadType: String.self) { strings in
-                        guard let first = strings.first else { return }
-                        DispatchQueue.main.async { code = first }
+                    if #available(iOS 16.0, *) {
+                        PasteButton(payloadType: String.self) { strings in
+                            guard let first = strings.first else { return }
+                            DispatchQueue.main.async { code = first }
+                        }
+                        .labelStyle(.titleAndIcon)
+                    } else {
+                        // iOS 15: reading UIPasteboard directly needs no paste permission prompt.
+                        Button {
+                            if let text = UIPasteboard.general.string {
+                                code = text
+                            }
+                        } label: {
+                            Label("粘贴", systemImage: "doc.on.clipboard")
+                        }
                     }
-                    .labelStyle(.titleAndIcon)
                 } footer: {
                     Text(model.tr(
                         "扫描电脑二维码或粘贴连接码（rc1…）添加电脑；中转码（rcr1…）仅添加中转线路；房间码（rcet1:…）导入内置 EasyTier 组网房间。",
@@ -82,7 +100,7 @@ struct AddDeviceSheet: View {
                 dismiss()
             }
         }
-        .presentationDetents([.medium, .large])
+        .sheetDetents(.mediumLarge)
     }
 
     private func add() { model.pasteCode(code) }

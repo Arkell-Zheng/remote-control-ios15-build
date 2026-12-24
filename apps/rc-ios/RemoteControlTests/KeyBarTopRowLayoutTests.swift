@@ -2,6 +2,7 @@ import CoreImage
 import SwiftUI
 import XCTest
 
+@available(iOS 16.0, *)
 final class KeyBarTopRowLayoutTests: XCTestCase {
     @MainActor
     func testControlsStayInsideTheirRows() throws {

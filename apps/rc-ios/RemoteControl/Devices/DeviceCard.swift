@@ -11,8 +11,7 @@ struct DeviceCard: View {
 
     @State private var composingText = false
     @State private var importing = false
-    @State private var pickingPhotos = false
-    @State private var photos: [PhotosPickerItem] = []
+    @State private var showingPhotoPicker = false
     @State private var renameOpen = false
     @State private var aliasDraft = ""
 
@@ -76,11 +75,18 @@ struct DeviceCard: View {
             do { FileTransfers.shared.send(to: device.id, urls: try result.get(), model: model) }
             catch { model.showToast(error.localizedDescription) }
         }
-        .photosPicker(isPresented: $pickingPhotos, selection: $photos, matching: .any(of: [.images, .videos]))
-        .onChange(of: photos) { items in
-            guard !items.isEmpty else { return }
-            photos = []
-            FileTransfers.shared.send(to: device.id, photos: items, model: model)
+        .sheet(isPresented: $showingPhotoPicker) {
+            PhotoPicker15(
+                filter: .any(of: [.images, .videos]),
+                selectionLimit: 0,
+                onPicked: { files in
+                    FileTransfers.shared.send(to: device.id, picked: files, model: model)
+                },
+                onError: { message in
+                    model.showToast(message)
+                },
+                onFinish: { showingPhotoPicker = false }
+            )
         }
         .alert(model.tr("修改备注名", "Rename Device"), isPresented: $renameOpen) {
             TextField(model.tr("备注名（留空恢复默认）", "Custom name (leave empty for default)"), text: $aliasDraft)
@@ -119,7 +125,7 @@ struct DeviceCard: View {
             Label(model.tr("发文字", "Send Text"), systemImage: "textformat")
         }
         if device.isOnline {
-            Button { pickingPhotos = true } label: {
+            Button { showingPhotoPicker = true } label: {
                 Label(model.tr("发照片或视频", "Send Photos or Videos"), systemImage: "photo")
             }
         }
@@ -148,13 +154,21 @@ private struct SendTextSheet: View {
     @State private var draft = ""
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             let invalid = draft.utf8.count > 64 * 1024 || draft.contains("\0")
             VStack(alignment: .leading) {
-                TextField(model.tr("输入文字或链接", "Enter text or a link"), text: $draft, axis: .vertical)
-                    .lineLimit(4...8)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focused)
+                if #available(iOS 16.0, *) {
+                    TextField(model.tr("输入文字或链接", "Enter text or a link"), text: $draft, axis: .vertical)
+                        .lineLimit(4...8)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focused)
+                } else {
+                    MultilineTextInput(
+                        placeholder: model.tr("输入文字或链接", "Enter text or a link"),
+                        text: $draft,
+                        focused: $focused
+                    )
+                }
                 if invalid {
                     Text(model.tr("请输入有效文字，最多 64 KiB", "Enter valid text up to 64 KiB"))
                         .font(.caption).foregroundStyle(.red)
@@ -177,6 +191,6 @@ private struct SendTextSheet: View {
             }
             .task { focused = true }
         }
-        .presentationDetents([.medium, .large])
+        .sheetDetents(.mediumLarge)
     }
 }

@@ -34,10 +34,11 @@ struct SettingsSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             Form {
                 Section {
-                    LabeledContent {
+                    HStack(spacing: Theme.Spacing.s) {
+                        Label(model.tr("设备名称", "Device Name"), systemImage: "ipad.and.iphone")
                         TextField(model.modelName, text: $name)
                             .multilineTextAlignment(.trailing)
                             .focused($nameFocused)
@@ -45,11 +46,11 @@ struct SettingsSheet: View {
                             .submitLabel(.done)
                             .accessibilityLabel(model.tr("设备名称", "Device Name"))
                             .accessibilityHint("留空时使用 \(model.modelName)")
-                    } label: {
-                        Label(model.tr("设备名称", "Device Name"), systemImage: "ipad.and.iphone")
                     }
                     if !model.localDeviceId.isEmpty {
-                        LabeledContent {
+                        HStack(spacing: Theme.Spacing.s) {
+                            Label(model.tr("本机 ID", "Device ID"), systemImage: "number")
+                            Spacer(minLength: Theme.Spacing.s)
                             HStack(spacing: Theme.Spacing.s) {
                                 Text(shortLocalId)
                                     .font(.system(.footnote, design: .monospaced))
@@ -64,8 +65,6 @@ struct SettingsSheet: View {
                                 .controlSize(.small)
                                 .disabled(idCopied)
                             }
-                        } label: {
-                            Label(model.tr("本机 ID", "Device ID"), systemImage: "number")
                         }
                     }
                 } header: {
@@ -158,10 +157,11 @@ struct SettingsSheet: View {
                 NetworkCheckSection(model: model)
 
                 Section(model.tr("关于", "About")) {
-                    LabeledContent {
-                        Text(Self.version)
-                    } label: {
+                    HStack(spacing: Theme.Spacing.s) {
                         Label(model.tr("版本", "Version"), systemImage: "info.circle")
+                        Spacer(minLength: Theme.Spacing.s)
+                        Text(Self.version)
+                            .foregroundStyle(.secondary)
                     }
                     Button {
                         releaseNotesPayload = model.currentReleaseNotesPayload()

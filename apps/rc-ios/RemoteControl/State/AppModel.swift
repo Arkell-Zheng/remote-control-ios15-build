@@ -1879,14 +1879,42 @@ final class AppModel: ObservableObject {
         let controller = scene.keyWindow?.rootViewController
         orientationLock = requested
         OrientationLock.mask = requested
-        controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: requested)) { [weak self, weak controller] _ in
-            guard let self, self.orientationLock == requested else { return }
-            self.orientationLock = previous
-            OrientationLock.mask = previous
+        if #available(iOS 16.0, *) {
             controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            self.showToast("当前窗口无法切换方向")
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: requested)) { [weak self, weak controller] _ in
+                guard let self, self.orientationLock == requested else { return }
+                self.orientationLock = previous
+                OrientationLock.mask = previous
+                controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                self.showToast("当前窗口无法切换方向")
+            }
+        } else {
+            Self.rotateOnIOS15(to: requested)
+            // iOS 15 has no completion callback: confirm the rotation landed, else restore.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak controller] in
+                guard let self, self.orientationLock == requested else { return }
+                if let current = controller?.view.window?.windowScene?.interfaceOrientation,
+                   current.isLandscape != requested.contains(.landscape) {
+                    self.orientationLock = previous
+                    OrientationLock.mask = previous
+                    Self.rotateOnIOS15(to: previous)
+                    self.showToast("当前窗口无法切换方向")
+                }
+            }
         }
+    }
+
+    /// iOS 15 predates `requestGeometryUpdate`; rotate by device orientation and re-query
+    /// supported masks through the app delegate.
+    private static func rotateOnIOS15(to mask: UIInterfaceOrientationMask) {
+        let target: UIInterfaceOrientation
+        if mask.contains(.landscape) {
+            target = mask.contains(.landscapeLeft) ? .landscapeLeft : .landscapeRight
+        } else {
+            target = .portrait
+        }
+        UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     /// Back to any orientation (leaving the session).
@@ -1895,7 +1923,11 @@ final class AppModel: ObservableObject {
         orientationLock = .all
         OrientationLock.mask = .all
         let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        scene?.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        if #available(iOS 16.0, *) {
+            scene?.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
     }
 
     /// True when the scene does not fill its screen, so the window can be resized.

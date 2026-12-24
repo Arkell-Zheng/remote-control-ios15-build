@@ -18,7 +18,7 @@ struct DevicesView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
                     if let err = model.initError {

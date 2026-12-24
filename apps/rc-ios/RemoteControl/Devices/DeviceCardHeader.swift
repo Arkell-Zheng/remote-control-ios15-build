@@ -27,18 +27,27 @@ struct DeviceCardHeader: View {
     }
 
     /// Tile beside the text normally; tile above the text at accessibility sizes, for width.
-    private var tileTextLayout: AnyLayout {
-        dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Spacing.s))
-            : AnyLayout(HStackLayout(spacing: Theme.Spacing.m))
+    @ViewBuilder private var tileTextLayout: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                tile
+                nameAndStatus
+            }
+        } else {
+            HStack(spacing: Theme.Spacing.m) {
+                tile
+                nameAndStatus
+            }
+        }
+    }
+
+    private var tile: some View {
+        DeviceIconTile(tone: status.tone, symbolName: status.device.symbolName)
     }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
-            tileTextLayout {
-                DeviceIconTile(tone: status.tone, symbolName: status.device.symbolName)
-                nameAndStatus
-            }
+            tileTextLayout
             Spacer(minLength: Theme.Spacing.s)
         }
         .frame(minHeight: Theme.Size.hit)

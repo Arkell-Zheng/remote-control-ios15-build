@@ -7,21 +7,34 @@ struct DeviceCardFooter: View {
     let status: DeviceStatus
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.s) {
-                if status.hasChips {
-                    DeviceChipRow(status: status)
-                }
-                Spacer(minLength: Theme.Spacing.s)
-                DeviceActionButtons(model: model, status: status)
+        if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                wideLayout
+                stackedLayout
             }
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                if status.hasChips {
-                    DeviceChipRow(status: status)
-                }
-                if status.hasActions {
-                    DeviceActionButtons(model: model, status: status)
-                }
+        } else {
+            // iOS 15: always stack so nothing clips on narrow cards.
+            stackedLayout
+        }
+    }
+
+    private var wideLayout: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            if status.hasChips {
+                DeviceChipRow(status: status)
+            }
+            Spacer(minLength: Theme.Spacing.s)
+            DeviceActionButtons(model: model, status: status)
+        }
+    }
+
+    private var stackedLayout: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            if status.hasChips {
+                DeviceChipRow(status: status)
+            }
+            if status.hasActions {
+                DeviceActionButtons(model: model, status: status)
             }
         }
     }

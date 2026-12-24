@@ -20,7 +20,7 @@ struct CreateVirtualDisplaySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             Form {
                 if model.creatingDisplayForNoDisplay {
                     Text("对方没有可用显示器，新建虚拟屏即可开始控制。")
@@ -61,10 +61,11 @@ struct CreateVirtualDisplaySheet: View {
             .pickerStyle(.segmented)
             if automatic {
                 let spec = model.followingControllerSpec
-                LabeledContent {
-                    Text("\(spec.width)×\(spec.height) · \(spec.hz) Hz")
-                } label: {
+                HStack(spacing: Theme.Spacing.s) {
                     Text("本机横屏规格")
+                    Spacer(minLength: Theme.Spacing.s)
+                    Text("\(spec.width)×\(spec.height) · \(spec.hz) Hz")
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 Menu("分辨率预设") {

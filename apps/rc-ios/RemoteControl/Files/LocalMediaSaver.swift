@@ -1,15 +1,9 @@
-import CoreTransferable
 import Photos
 import UniformTypeIdentifiers
 
 /// Picker URLs may be revoked before a queued upload starts. Own only this temporary copy.
-struct PickedFile: Transferable {
+struct PickedFile {
     let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(importedContentType: .image) { try PickedFile(copying: $0.file) }
-        FileRepresentation(importedContentType: .movie) { try PickedFile(copying: $0.file) }
-    }
 
     init(copying source: URL) throws {
         let access = source.startAccessingSecurityScopedResource()

@@ -643,7 +643,7 @@ jobs:
           sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
           sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
           subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
-                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+                          "-target", "arm64-apple-ios15.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
           PY
 
       - name: Install pinned Rust

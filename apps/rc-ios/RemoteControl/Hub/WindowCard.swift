@@ -182,7 +182,7 @@ struct HubDock: View {
                 .frame(width: 1, height: compact ? 22 : 28)
                 .padding(.horizontal, 7)
                 .accessibilityHidden(true)
-            ScrollView(.horizontal) {
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(apps) { app in
                         tile(label: app.appName, selected: pinned == app.appKey, action: { onTap(app.appKey) }) {
@@ -193,7 +193,6 @@ struct HubDock: View {
                     }
                 }
             }
-            .scrollIndicators(.hidden)
             .frame(maxWidth: CGFloat(apps.count) * (tileSize + 8) - 8)
         }
         .fixedSize(horizontal: false, vertical: true)

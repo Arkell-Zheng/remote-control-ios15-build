@@ -11,10 +11,11 @@ struct SessionVolumeSlider: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            LabeledContent {
-                Text((dragValue ?? Double(volume)) / 100, format: .percent.precision(.fractionLength(0)))
-            } label: {
+            HStack(spacing: Theme.Spacing.s) {
                 Text(title)
+                Spacer(minLength: Theme.Spacing.s)
+                Text((dragValue ?? Double(volume)) / 100, format: .percent.precision(.fractionLength(0)))
+                    .foregroundStyle(.secondary)
             }
             .monospacedDigit()
             .accessibilityHidden(true)

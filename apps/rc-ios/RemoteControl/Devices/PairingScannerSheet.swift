@@ -16,14 +16,14 @@ struct PairingScannerSheet: View {
     @State private var cameraState: CameraState = .starting
     @State private var unrelated = false
     @State private var photoError: String?
-    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showPhotoPicker = false
     @State private var torchAvailable = false
     @State private var torchActive = false
     @State private var torchCommand = 0
     @State private var closing = false
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             VStack(spacing: Theme.Spacing.l) {
                 if permission == .authorized && cameraState != .failed && phase == .active && !closing {
                     scanner
@@ -59,17 +59,13 @@ struct PairingScannerSheet: View {
                     Button("返回", action: close)
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
+                    Button { showPhotoPicker = true } label: {
                         Label("相册", systemImage: "photo.on.rectangle")
                     }
                 }
             }
             .onChange(of: phase) { next in
                 if next != .active && cameraState != .failed { resetCaptureState() }
-            }
-            .onChange(of: selectedPhoto) { item in
-                guard let item else { return }
-                scanPhotoItem(item)
             }
             .task(id: phase) {
                 guard phase == .active else { return }
@@ -82,7 +78,16 @@ struct PairingScannerSheet: View {
                 permission = status
             }
         }
-        .presentationDetents([.large])
+        .sheetDetents(.large)
+        .sheet(isPresented: $showPhotoPicker) {
+            PhotoPicker15(
+                filter: .images,
+                selectionLimit: 1,
+                onPicked: handlePickedPhotos,
+                onError: { message in photoError = message },
+                onFinish: { showPhotoPicker = false }
+            )
+        }
     }
 
     private var scanner: some View {
@@ -119,7 +124,7 @@ struct PairingScannerSheet: View {
 
     private var fallbackActions: some View {
         HStack(spacing: Theme.Spacing.m) {
-            PhotosPicker(selection: $selectedPhoto, matching: .images) {
+            Button { showPhotoPicker = true } label: {
                 Label("从相册选图", systemImage: "photo.on.rectangle")
             }
             .buttonStyle(.bordered)
@@ -138,11 +143,13 @@ struct PairingScannerSheet: View {
         return "将电脑上的配对二维码放入框内，或从相册选择截图。"
     }
 
-    private func scanPhotoItem(_ item: PhotosPickerItem) {
+    private func handlePickedPhotos(_ files: [PickedFile]) {
+        guard let file = files.first else { return }
+        for extra in files.dropFirst() { extra.discard() }
         photoError = nil
         Task {
-            defer { selectedPhoto = nil }
-            guard let data = try? await item.loadTransferable(type: Data.self) else {
+            defer { file.discard() }
+            guard let data = try? Data(contentsOf: file.url) else {
                 photoError = "无法读取所选图片，请重试或直接粘贴连接码。"
                 return
             }

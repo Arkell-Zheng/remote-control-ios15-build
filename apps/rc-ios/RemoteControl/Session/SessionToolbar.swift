@@ -34,7 +34,7 @@ struct SessionToolbar: View {
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         // Outside the cap: the options form follows the user's full text size.
         .sheet(isPresented: $showingOptions, onDismiss: optionsDismissed) {
-            NavigationStack {
+            NavigationContainer {
                 optionsForm
                     .navigationTitle("更多选项")
                     .navigationBarTitleDisplayMode(.inline)
@@ -131,13 +131,7 @@ struct SessionToolbar: View {
 
     private var touchModeButton: some View {
         Button(action: toggleTouchMode) {
-            // Falls back to the symbol alone when a narrow window can't fit the mode name.
-            ViewThatFits(in: .horizontal) {
-                Label(touchModeName, systemImage: touchModeSymbol)
-                    .labelStyle(.titleAndIcon)
-                Label(touchModeName, systemImage: touchModeSymbol)
-                    .labelStyle(.iconOnly)
-            }
+            touchModeLabel
             .font(.subheadline)
             .padding(.horizontal, Theme.Spacing.m)
             .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
@@ -147,6 +141,21 @@ struct SessionToolbar: View {
         .accessibilityLabel("触控模式")
         .accessibilityValue(touchModeName)
         .accessibilityHint(touchModeHint)
+    }
+
+    /// Falls back to the symbol alone when a narrow window can't fit the mode name.
+    @ViewBuilder private var touchModeLabel: some View {
+        if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                Label(touchModeName, systemImage: touchModeSymbol)
+                    .labelStyle(.titleAndIcon)
+                Label(touchModeName, systemImage: touchModeSymbol)
+                    .labelStyle(.iconOnly)
+            }
+        } else {
+            Label(touchModeName, systemImage: touchModeSymbol)
+                .labelStyle(.iconOnly)
+        }
     }
 
     private var resetZoomButton: some View {
@@ -245,13 +254,11 @@ struct SessionToolbar: View {
                     Toggle("只走中转", isOn: relayOnlyBinding)
                 }
                 Toggle("显示帧率与延迟", isOn: statsHudBinding)
-                NavigationLink {
-                    Form {
-                        TouchFeedbackSection(model: model)
-                    }
-                    .navigationTitle(model.tr("触控与反馈", "Touch & Feedback"))
-                    .navigationBarTitleDisplayMode(.inline)
-                } label: {
+                NavigationLink(destination: Form {
+                    TouchFeedbackSection(model: model)
+                }
+                .navigationTitle(model.tr("触控与反馈", "Touch & Feedback"))
+                .navigationBarTitleDisplayMode(.inline)) {
                     Label(model.tr("触控与反馈", "Touch & Feedback"), systemImage: "hand.tap")
                 }
                 Button {

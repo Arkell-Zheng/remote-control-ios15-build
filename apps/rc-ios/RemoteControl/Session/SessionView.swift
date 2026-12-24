@@ -143,8 +143,8 @@ struct SessionView: View {
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
-        .defersSystemGestures(on: .all)
+        .hideSystemOverlays()
+        .defersSystemGesturesIfSupported()
         .onAppear {
             modifiers.model = model
             gamepads.attach(model, owner: hooksOwner)

@@ -4,6 +4,7 @@ import SwiftUI
 /// disconnected or failed. When the stream already had a frame, the video behind is dimmed.
 struct ConnectingOverlay: View {
     @ObservedObject var model: AppModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// Diameter of the state icon's circle.
     private static let iconSize: CGFloat = 56
@@ -19,14 +20,24 @@ struct ConnectingOverlay: View {
                 .accessibilityHidden(true)
 
             // Scroll only when the card does not fit (landscape iPhone, large Dynamic Type).
-            ViewThatFits(in: .vertical) {
-                card
-                    .padding(Theme.Spacing.xxl)
-                ScrollView {
+            if #available(iOS 16.0, *) {
+                ViewThatFits(in: .vertical) {
                     card
                         .padding(Theme.Spacing.xxl)
+                    ScrollView {
+                        card
+                            .padding(Theme.Spacing.xxl)
+                    }
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
+            } else {
+                GeometryReader { geo in
+                    ScrollView(showsIndicators: false) {
+                        card
+                            .padding(Theme.Spacing.xxl)
+                            .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                    }
+                }
             }
         }
     }
@@ -102,13 +113,25 @@ struct ConnectingOverlay: View {
 
     /// Filled buttons, not glass, because they sit on the glass card.
     /// Side by side when they fit, stacked at large text sizes.
-    private var actions: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.m) { actionButtons }
-            VStack(spacing: Theme.Spacing.s) { actionButtons }
+    @ViewBuilder private var actions: some View {
+        if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Spacing.m) { actionButtons }
+                VStack(spacing: Theme.Spacing.s) { actionButtons }
+            }
+            .controlSize(.large)
+            .padding(.top, Theme.Spacing.xxs)
+        } else {
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: Theme.Spacing.s) { actionButtons }
+                } else {
+                    HStack(spacing: Theme.Spacing.m) { actionButtons }
+                }
+            }
+            .controlSize(.large)
+            .padding(.top, Theme.Spacing.xxs)
         }
-        .controlSize(.large)
-        .padding(.top, Theme.Spacing.xxs)
     }
 
     @ViewBuilder

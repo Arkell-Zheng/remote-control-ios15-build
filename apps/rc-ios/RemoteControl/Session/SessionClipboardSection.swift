@@ -9,6 +9,7 @@ private enum ClipboardTransferError: Error {
 
 /// Transferable wrapper for iOS 16+ `PasteButton` so both plain text and images can be sent
 /// directly to the host without triggering an iOS paste confirmation alert.
+@available(iOS 16.0, *)
 private struct ClipboardTransferItem: Transferable {
     let payload: ClipboardPayload
 
@@ -55,13 +56,24 @@ struct SessionClipboardSection: View {
             HStack {
                 Label(model.tr("发送本机剪贴板到电脑", "Send to \(model.hostShortName)"), systemImage: "paperplane")
                 Spacer()
-                PasteButton(payloadType: ClipboardTransferItem.self) { items in
-                    if let first = items.first {
-                        model.sendClipboardFromPasteButton(first.payload)
+                if #available(iOS 16.0, *) {
+                    PasteButton(payloadType: ClipboardTransferItem.self) { items in
+                        if let first = items.first {
+                            model.sendClipboardFromPasteButton(first.payload)
+                        }
                     }
+                    .labelStyle(.titleAndIcon)
+                    .controlSize(.small)
+                } else {
+                    // iOS 15: no paste permission prompt, read the pasteboard directly.
+                    Button {
+                        model.pushLocalClipboardNow()
+                    } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .labelStyle(.titleAndIcon)
-                .controlSize(.small)
             }
         } header: {
             Text(model.tr("剪贴板", "Clipboard"))

@@ -13,7 +13,7 @@ OUT_DIR="$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE")"
 ET_DIR="${RC_EASYTIER_DIR:-$ROOT/../rc-easytier-plugin}"
 ET_PROFILE="${ET_PROFILE:-release}"
 ET_OUT_DIR="$([ "$ET_PROFILE" = dev ] && echo debug || echo "$ET_PROFILE")"
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 
 if [ ! -f "$ET_DIR/rc-easytier/Cargo.toml" ]; then
   echo "error: rc-easytier source not found at $ET_DIR (set RC_EASYTIER_DIR)" >&2
