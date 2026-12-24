@@ -82,7 +82,7 @@ struct SettingsSheet: View {
                         Label(model.tr("主题", "Theme"), systemImage: "circle.lefthalf.filled")
                     }
                     VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        LabeledContent {
+                        LabeledContentCompat {
                             Text(glassTranslucency.rounded() / 100, format: .percent.precision(.fractionLength(0)))
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
@@ -736,7 +736,7 @@ struct AutoUnlockSettingsSection: View {
             ))
         }
         .sheet(item: $editingDevice) { device in
-            NavigationStack {
+            NavigationContainer {
                 Form {
                     Section(device.displayName) {
                         Picker(model.tr("凭据类型", "Credential Type"), selection: $isPin) {

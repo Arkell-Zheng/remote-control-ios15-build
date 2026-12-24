@@ -27,7 +27,7 @@ struct SessionInputSection: View {
                 ForEach(gamepads.names, id: \.self) { name in Text(name) }
                 Toggle(model.tr("手柄震动", "Controller Rumble"), isOn: $model.gamepadRumbleEnabled)
                     .disabled(!model.gamepadEnabled)
-                LabeledContent("ViGEmBus", value: status)
+                LabeledContentCompat("ViGEmBus", value: status)
                 if model.gamepadDriver == .installing { ProgressView() }
                 if !model.gamepadDriverError.isEmpty {
                     Text(model.gamepadDriverError).font(.footnote).foregroundStyle(.secondary)

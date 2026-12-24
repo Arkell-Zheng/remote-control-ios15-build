@@ -169,6 +169,35 @@ struct FileShareButton<Label: View>: View {
     }
 }
 
+/// `LabeledContent` on iOS 16+, an equivalent row before.
+struct LabeledContentCompat<Label: View, Content: View>: View {
+    private let label: Label
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.content = content()
+        self.label = label()
+    }
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            LabeledContent { content } label: { label }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.s) {
+                label
+                Spacer(minLength: 0)
+                content
+            }
+        }
+    }
+}
+
+extension LabeledContentCompat where Label == Text, Content == Text {
+    init(_ title: String, value: String) {
+        self.init(content: { Text(value).foregroundStyle(.secondary) }, label: { Text(title) })
+    }
+}
+
 /// Multi-line text entry for iOS 15 (`TextField(axis: .vertical)` is iOS 16+).
 struct MultilineTextInput: View {
     let placeholder: String

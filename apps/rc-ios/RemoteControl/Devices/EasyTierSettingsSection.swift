@@ -41,7 +41,7 @@ struct EasyTierSettingsSection: View {
                 Label(model.tr("启用 EasyTier 组网", "Enable EasyTier Mesh"), systemImage: "point.3.connected.trianglepath.dotted")
             }
 
-            LabeledContent {
+            LabeledContentCompat {
                 TextField(model.tr("房间名称", "Room name"), text: $roomName)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
@@ -50,7 +50,7 @@ struct EasyTierSettingsSection: View {
                 Label(model.tr("房间名称", "Room Name"), systemImage: "tag")
             }
 
-            LabeledContent {
+            LabeledContentCompat {
                 HStack(spacing: Theme.Spacing.s) {
                     if showSecret {
                         TextField(model.tr("房间密码", "Password"), text: $roomSecret)
@@ -79,7 +79,7 @@ struct EasyTierSettingsSection: View {
             Button {
                 showNodes = true
             } label: {
-                LabeledContent {
+                LabeledContentCompat {
                     Text(model.tr("\(peers.count) 个节点", "\(peers.count) nodes"))
                         .foregroundStyle(.secondary)
                 } label: {
@@ -97,14 +97,27 @@ struct EasyTierSettingsSection: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                PasteButton(payloadType: String.self) { strings in
-                    guard let first = strings.first else { return }
-                    DispatchQueue.main.async {
-                        importRoomCode(first)
+                if #available(iOS 16.0, *) {
+                    PasteButton(payloadType: String.self) { strings in
+                        guard let first = strings.first else { return }
+                        DispatchQueue.main.async {
+                            importRoomCode(first)
+                        }
                     }
+                    .labelStyle(.titleAndIcon)
+                    .controlSize(.small)
+                } else {
+                    // iOS 15: reading UIPasteboard directly needs no paste permission prompt.
+                    Button {
+                        if let text = UIPasteboard.general.string {
+                            importRoomCode(text)
+                        }
+                    } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .labelStyle(.titleAndIcon)
-                .controlSize(.small)
 
                 Spacer(minLength: 0)
 
@@ -187,7 +200,7 @@ private struct EasyTierNodesSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationContainer {
             Form {
                 Section(model.tr("内置公共节点", "Built-in Public Nodes")) {
                     ForEach(EasyTierPublicPeer.presets) { preset in
@@ -252,7 +265,7 @@ private struct EasyTierNodesSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .sheetDetents(.mediumLarge)
     }
 
     private func togglePreset(_ url: String, enabled: Bool) {
