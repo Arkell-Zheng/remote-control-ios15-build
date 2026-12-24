@@ -192,12 +192,6 @@ struct LabeledContentCompat<Label: View, Content: View>: View {
     }
 }
 
-extension LabeledContentCompat where Label == Text, Content == Text {
-    init(_ title: String, value: String) {
-        self.init(content: { Text(value).foregroundStyle(.secondary) }, label: { Text(title) })
-    }
-}
-
 /// Multi-line text entry for iOS 15 (`TextField(axis: .vertical)` is iOS 16+).
 struct MultilineTextInput: View {
     let placeholder: String
