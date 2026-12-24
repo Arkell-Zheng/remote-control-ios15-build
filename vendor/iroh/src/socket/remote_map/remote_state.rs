@@ -1243,12 +1243,7 @@ impl State {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let addrs: Vec<transports::Addr> = to_transports_addr(self.endpoint_id, addrs).collect();
-        self.last_resolve_addrs.clear();
-        for addr in addrs.iter().take(8) {
-            if !self.last_resolve_addrs.contains(addr) {
-                self.last_resolve_addrs.push(addr.clone());
-            }
-        }
+        fill_last_resolve_addrs(&mut self.last_resolve_addrs, &addrs);
         self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
@@ -2203,6 +2198,24 @@ impl Future for OnClosed {
     }
 }
 
+/// Keep direct candidates first when all resolved addresses do not fit in the snapshot.
+fn fill_last_resolve_addrs(
+    snapshot: &mut SmallVec<[transports::Addr; 8]>,
+    addrs: &[transports::Addr],
+) {
+    snapshot.clear();
+    for want_ip in [true, false] {
+        for addr in addrs {
+            if matches!(addr, transports::Addr::Ip(_)) == want_ip && !snapshot.contains(addr) {
+                snapshot.push(addr.clone());
+                if snapshot.len() == 8 {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Converts an iterator of [`TransportAddr'] into an iterator of [`transports::Addr`].
 fn to_transports_addr(
     endpoint_id: EndpointId,
@@ -2230,6 +2243,43 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_snapshot_prefers_direct_over_relays_and_replaces_old_addresses() {
+        let endpoint = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let mut addrs: Vec<_> = (0..9)
+            .map(|i| {
+                transports::Addr::Relay(format!("https://r{i}.invalid").parse().unwrap(), endpoint)
+            })
+            .collect();
+        let mut snapshot = SmallVec::new();
+        fill_last_resolve_addrs(&mut snapshot, &addrs);
+        assert_eq!(snapshot.as_slice(), &addrs[..8]);
+
+        let direct = transports::Addr::Ip("127.0.0.1:45001".parse().unwrap());
+        addrs.push(direct.clone());
+        fill_last_resolve_addrs(&mut snapshot, &addrs);
+        assert_eq!(snapshot[0], direct);
+        assert_eq!(&snapshot[1..], &addrs[..7]);
+
+        fill_last_resolve_addrs(&mut snapshot, &[]);
+        assert!(snapshot.is_empty());
+    }
+
+    #[test]
+    fn resolve_snapshot_counts_distinct_canonical_ips_before_truncating() {
+        let endpoint = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let ips: Vec<_> = (1..=9)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+            .collect();
+        let mapped = "[::ffff:192.0.2.1]:1".parse().unwrap();
+        let input = [mapped, ips[0]].into_iter().chain(ips.iter().copied());
+        let addrs: Vec<_> = to_transports_addr(endpoint, input.map(TransportAddr::Ip)).collect();
+        let mut snapshot = SmallVec::new();
+        fill_last_resolve_addrs(&mut snapshot, &addrs);
+        let expected: Vec<_> = ips[..8].iter().copied().map(transports::Addr::Ip).collect();
+        assert_eq!(snapshot.as_slice(), expected.as_slice());
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {

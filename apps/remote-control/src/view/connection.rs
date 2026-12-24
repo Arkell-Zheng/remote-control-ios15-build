@@ -849,13 +849,33 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
     }
 }
 
-fn parse_live_lan(reply: &str) -> Option<SocketAddr> {
-    let raw = reply.strip_prefix("ok\t")?.trim();
-    if raw.is_empty() || raw.contains('\t') {
-        return None;
+fn parse_live_direct(reply: &str, is_physical: impl FnOnce(SocketAddr) -> bool) -> Option<[Option<SocketAddr>; 2]> {
+    let fields = reply.trim_end_matches(['\r', '\n']).strip_prefix("ok\t")?;
+    let (physical, easytier) = fields.split_once('\t')?;
+    if easytier.contains('\t') { return None; }
+    let addr = |raw: &str| raw.parse::<SocketAddr>().ok().filter(|a| a.port() != 0);
+    Some([
+        addr(physical).filter(|a| is_physical(*a)),
+        addr(easytier).filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST),
+    ])
+}
+
+fn due_direct_probes(
+    [mut physical, mut easytier]: [Option<SocketAddr>; 2],
+    open_ips: impl IntoIterator<Item = (SocketAddr, bool)>,
+    last: &[Option<(SocketAddr, u64, Instant)>; 2],
+    net_gen: u64,
+    now: Instant,
+) -> [Option<SocketAddr>; 2] {
+    const PROBE_COOLDOWN: Duration = Duration::from_secs(60);
+    for (open, selected_physical) in open_ips {
+        if physical == Some(open) { physical = None; }
+        if selected_physical || easytier == Some(open) { easytier = None; }
     }
-    let addr: SocketAddr = raw.parse().ok()?;
-    (addr.port() != 0).then_some(addr)
+    let candidates = [physical, easytier];
+    std::array::from_fn(|i| candidates[i].filter(|addr| last[i].is_none_or(|(prev, gen_at_probe, at)| {
+        prev != *addr || gen_at_probe != net_gen || now.duration_since(at) >= PROBE_COOLDOWN
+    })))
 }
 
 async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<String> {
@@ -866,35 +886,35 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
     }
 }
 
-/// Pure candidate discovery for an active lobby Viewer session:
-/// asks the local node for a fresh verified physical LAN address and probes it
-/// via QUIC multipath (`try_direct_addr`) while keeping egress classification
-/// fresh on local address changes.
+/// Discover fresh physical LAN and EasyTier paths on an active lobby Viewer session.
 pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);
-    const PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 
     let id = conn.remote_id();
     let mut addr_watch = ep.watch_addr();
     let mut net_gen: u64 = 0;
-    let mut last_lan_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
+    let mut last_probes = [None; 2];
 
     loop {
         if conn.close_reason().is_some() {
             return;
         }
-        if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-lan\t{id}")).await
-            && let Some(lan) = parse_live_lan(&reply)
-            && rc_net::select::is_physical_on_link(lan)
-            && net::direct_addr(&conn) != Some(lan)
+        if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-direct\t{id}")).await
+            && let Some(candidates) = parse_live_direct(&reply, rc_net::select::is_physical_on_link)
         {
-            let cooled_down = last_lan_probe.is_none_or(|(prev_addr, prev_gen, at)| {
-                prev_addr != lan || prev_gen != net_gen || at.elapsed() >= PROBE_COOLDOWN
+            let paths = conn.paths();
+            let open_ips = paths.iter().filter_map(|p| match p.remote_addr() {
+                iroh::TransportAddr::Ip(a) => Some((*a, p.is_selected() && rc_net::select::is_physical_on_link(*a))),
+                _ => None,
             });
-            if cooled_down && conn.close_reason().is_none() {
-                last_lan_probe = Some((lan, net_gen, std::time::Instant::now()));
-                ep.try_direct_addr(id, lan);
+            let probes = due_direct_probes(candidates, open_ips, &last_probes, net_gen, Instant::now());
+            for (candidate, last) in probes.into_iter().zip(&mut last_probes) {
+                if let Some(addr) = candidate {
+                    if conn.close_reason().is_some() { return; }
+                    ep.try_direct_addr(id, addr);
+                    *last = Some((addr, net_gen, Instant::now()));
+                }
             }
         }
         tokio::select! {
@@ -912,6 +932,72 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_direct_reply_preserves_empty_slots_and_requires_exact_framing() {
+        let lan: SocketAddr = "192.168.1.8:47820".parse().unwrap();
+        let et: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        let parse = |line: &str| parse_live_direct(line, |a| a == lan);
+        assert_eq!(parse(&format!("ok\t{lan}\t{et}")), Some([Some(lan), Some(et)]));
+        assert_eq!(parse(&format!("ok\t{lan}\t\r\n")), Some([Some(lan), None]));
+        assert_eq!(parse(&format!("ok\t\t{et}\n")), Some([None, Some(et)]));
+        assert_eq!(parse("ok\t\t"), Some([None, None]));
+        for malformed in ["ok", "ok\t", "ok\t192.168.1.8:47820", "err\t\t", "ok\t\t\t", "ok\t\t127.0.0.1:45001\textra"] {
+            assert_eq!(parse(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn live_direct_discards_only_the_invalid_slot() {
+        let lan: SocketAddr = "192.168.1.8:47820".parse().unwrap();
+        let et: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        for bad in ["bad", "192.168.1.8:0", "100.64.0.5:47820"] {
+            assert_eq!(parse_live_direct(&format!("ok\t{bad}\t{et}"), |a| a.ip() == lan.ip()), Some([None, Some(et)]));
+        }
+        for bad in ["bad", "127.0.0.1:0", "127.0.0.2:45001", "[::1]:45001", "192.168.1.8:47820"] {
+            assert_eq!(parse_live_direct(&format!("ok\t{lan}\t{bad}"), |a| a == lan), Some([Some(lan), None]));
+        }
+    }
+
+    #[test]
+    fn live_direct_cooldowns_are_independent_per_address_and_network_generation() {
+        let lan = "192.168.1.8:47820".parse().unwrap();
+        let et = "127.0.0.1:45001".parse().unwrap();
+        let both = [Some(lan), Some(et)];
+        let now = Instant::now();
+        assert_eq!(due_direct_probes(both, [], &[None; 2], 7, now), both);
+        let last = [Some((lan, 7, now)), Some((et, 7, now + Duration::from_secs(1)))];
+        assert_eq!(due_direct_probes(both, [], &last, 7, now + Duration::from_secs(59)), [None, None]);
+        assert_eq!(due_direct_probes(both, [], &last, 7, now + Duration::from_secs(60)), [Some(lan), None]);
+        assert_eq!(due_direct_probes(both, [], &last, 7, now + Duration::from_secs(61)), both);
+        let shortly_after = now + Duration::from_secs(2);
+        for slot in 0..2 {
+            let mut changed = both;
+            let mut addr = changed[slot].unwrap();
+            addr.set_port(addr.port() + 1);
+            changed[slot] = Some(addr);
+            let mut expected = [None; 2];
+            expected[slot] = Some(addr);
+            assert_eq!(due_direct_probes(changed, [], &last, 7, shortly_after), expected);
+        }
+        assert_eq!(due_direct_probes(both, [], &last, 8, shortly_after), both);
+    }
+
+    #[test]
+    fn live_direct_skips_open_backups_and_selected_physical_suppresses_only_easytier() {
+        let lan = "192.168.1.8:47820".parse().unwrap();
+        let et = "127.0.0.1:45001".parse().unwrap();
+        let other_lan = "192.168.1.9:47820".parse().unwrap();
+        let both = [Some(lan), Some(et)];
+        let now = Instant::now();
+        let due = |paths: &[(SocketAddr, bool)]| due_direct_probes(both, paths.iter().copied(), &[None; 2], 1, now);
+        assert_eq!(due(&[(lan, false)]), [None, Some(et)]);
+        assert_eq!(due(&[(et, false)]), [Some(lan), None]);
+        assert_eq!(due(&[(lan, false), (et, false)]), [None, None]);
+        assert_eq!(due(&[(lan, true)]), [None, None]);
+        assert_eq!(due(&[(other_lan, true)]), [Some(lan), None]);
+        assert_eq!(due(&[]), both);
+    }
 
     #[test]
     fn public_pause_only_probes_new_live_wan_candidates_within_budget() {

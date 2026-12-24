@@ -136,11 +136,13 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     for q in [
         format!("dial\t{}", node.sh.me),
         format!("dial-live-wan\t{}", node.sh.me),
-        format!("dial-live-lan\t{}", node.sh.me),
     ] {
         assert!(node.request(&q).starts_with("ok\t"), "{q} should succeed");
     }
+    assert_eq!(node.request(&format!("dial-live-direct\t{}", node.sh.me)), "ok\t\t");
+    assert!(node.request(&format!("dial-live-direct\t{}\textra", node.sh.me)).starts_with("err\t"));
     assert_eq!(node.state_generation(), before_dial, "read-only dial queries must not wake lobby polling");
+    assert!(node.request(&format!("dial-live-lan\t{}", node.sh.me)).starts_with("err\t"));
     assert!(node.request("set-name\ttest-host").starts_with("ok\t"));
     assert_ne!(node.state_generation(), before_dial, "mutating requests must still bump generation");
     {
@@ -198,7 +200,7 @@ fn issue111_initial_close_reopen_and_close_ignores_stale_reports() {
 
 impl Node {
     /// Version of the local node command protocol, independent of the release version.
-    pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
+    pub(crate) const LOCAL_IPC_VERSION: u32 = 2;
 
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn check_local_ipc_version(request: impl FnOnce(&str) -> Result<String>) -> Result<()> {
@@ -455,20 +457,48 @@ impl Node {
                     fresh_wan_hints(&st, &i).iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
                 })
             }
-            "dial-live-lan" => {
+            "dial-live-direct" => {
                 notify = false;
-                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                    let candidate = {
-                        let st = self.sh.st.lock().unwrap();
-                        st.peers
-                            .get(&i)
-                            .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
-                    };
-                    candidate
-                        .filter(|a| rc_net::select::is_physical_on_link(*a))
-                        .map(|a| a.to_string())
-                        .unwrap_or_default()
-                })
+                match (id(1), f.len()) {
+                    (Some(i), 2) => {
+                        let (lan_candidate, lan_only) = {
+                            let st = self.sh.st.lock().unwrap();
+                            let lan = (!super::peer::is_room_temp(&st, &i))
+                                .then(|| {
+                                    st.peers
+                                        .get(&i)
+                                        .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                                })
+                                .flatten();
+                            (lan, super::peer::is_lan_temp(&st, &i))
+                        };
+                        let physical = lan_candidate
+                            .filter(|a| rc_net::select::is_physical_on_link(*a))
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                        let easytier = {
+                            #[cfg(feature = "desktop")]
+                            {
+                                if !lan_only && self.sh.easytier.has_peer(i) {
+                                    self.sh
+                                        .easytier
+                                        .candidate(i)
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            #[cfg(not(feature = "desktop"))]
+                            {
+                                let _ = lan_only;
+                                String::new()
+                            }
+                        };
+                        Ok(format!("{physical}\t{easytier}"))
+                    }
+                    _ => Err(anyhow!("bad id")),
+                }
             }
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
                 (Some(i), Some(addr)) => self.direct_seen(i, addr),

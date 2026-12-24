@@ -485,17 +485,73 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
 }
 
 #[cfg(feature = "desktop")]
+const EASYTIER_UPGRADE_RECHECK_EVERY: Duration = Duration::from_secs(20);
+
+#[cfg(feature = "desktop")]
+fn probe_easytier_direct(sh: &Shared, live_conns: Vec<(EndpointId, iroh::endpoint::Connection)>) {
+    if live_conns.is_empty() || sh.is_stopped() {
+        return;
+    }
+    let ep = sh.ep();
+    for (id, conn) in live_conns {
+        if let Some(addr) = sh.easytier.candidate(id)
+            && !conn
+                .paths()
+                .iter()
+                .any(|p| matches!(p.remote_addr(), iroh::TransportAddr::Ip(sa) if p.is_selected() || *sa == addr))
+        {
+            ep.try_direct_addr(id, addr);
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
 pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
     let mut rx = sh.easytier.subscribe_peers();
+    let mut recheck = tokio::time::interval(EASYTIER_UPGRADE_RECHECK_EVERY);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    recheck.tick().await;
     loop {
         if sh.is_stopped() {
             return;
         }
-        if rx.changed().await.is_err() {
-            return;
+        let changed = tokio::select! {
+            biased;
+            res = rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+                true
+            }
+            _ = recheck.tick() => false,
+        };
+        if !changed {
+            let found: Vec<EndpointId> = rx.borrow().iter().copied().collect();
+            if found.is_empty() {
+                continue;
+            }
+            let live_conns = {
+                let st = sh.st.lock().unwrap();
+                found
+                    .into_iter()
+                    .filter(|&id| id != sh.me && !super::peer::is_lan_temp(&st, &id))
+                    .filter_map(|id| {
+                        let conn = st
+                            .peers
+                            .get(&id)?
+                            .conn
+                            .as_ref()
+                            .filter(|c| c.close_reason().is_none())?
+                            .clone();
+                        Some((id, conn))
+                    })
+                    .collect()
+            };
+            probe_easytier_direct(&sh, live_conns);
+            continue;
         }
         let found: BTreeSet<EndpointId> = rx.borrow_and_update().iter().copied().collect();
-        let mut try_direct = Vec::new();
+        let mut live_conns = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
             for &id in &found {
@@ -503,15 +559,15 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
                     continue;
                 }
                 let forgotten = st.store.is_forgotten(&id);
+                let lan_only = super::peer::is_lan_temp(&st, &id);
                 let p = st.peers.entry(id).or_insert_with(Peer::new);
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Room);
                 }
-                let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
-                if let Some(addr) = sh.easytier.candidate(id)
-                    && live_conn.is_some_and(|c| !net::has_direct_path(c))
+                if !lan_only
+                    && let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
                 {
-                    try_direct.push((id, addr));
+                    live_conns.push((id, conn.clone()));
                 }
                 let online = matches!(p.status, Status::Online { .. });
                 if !online || !p.running {
@@ -534,12 +590,7 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
                 }
             }
         }
-        if !try_direct.is_empty() {
-            let ep = sh.ep();
-            for (id, addr) in try_direct {
-                ep.try_direct_addr(id, addr);
-            }
-        }
+        probe_easytier_direct(&sh, live_conns);
         sh.changed();
     }
 }
