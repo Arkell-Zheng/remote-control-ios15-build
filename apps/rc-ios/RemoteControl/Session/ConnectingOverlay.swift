@@ -116,36 +116,44 @@ struct ConnectingOverlay: View {
         if isFailure {
             // Bold label: white on the accent fill needs the weight to stay readable.
             Button(action: reconnect) {
-                Text("重新连接").bold()
+                Text(model.tr("重新连接", "Reconnect")).bold()
             }
             .buttonStyle(.borderedProminent)
         }
         switch model.phase {
         case .connecting, .waitingConsent:
-            Button("取消连接", action: disconnect)
+            Button(model.tr("取消连接", "Cancel"), action: disconnect)
                 .buttonStyle(.bordered)
                 .tint(.primary)
         case .error, .disconnected:
-            Button("返回电脑列表", action: disconnect)
+            Button(model.tr("返回电脑列表", "Back to Computers"), action: disconnect)
                 .buttonStyle(.bordered)
                 .tint(.primary)
         case .paused, .connected:
             if model.canCancelDisplaySwitch {
-                Button("Cancel display switch", action: disconnect)
+                Button(model.tr("取消切换显示器", "Cancel Display Switch"), action: disconnect)
                     .buttonStyle(.bordered)
                     .tint(.primary)
             } else if model.phase == .connected && model.hintCode == AppModel.lockedHintCode {
-                if model.remoteLocked && model.remoteCanUnlock && model.hasActiveUnlockCredential {
-                    Button(action: model.triggerManualUnlock) {
-                        Text(model.tr("解锁电脑", "Unlock Computer")).bold()
+                if model.remoteLocked && model.remoteCanUnlock {
+                    if model.hasActiveUnlockCredential {
+                        Button(action: model.triggerManualUnlock) {
+                            Text(model.tr("解锁电脑", "Unlock Computer")).bold()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(action: model.triggerManualUnlock) {
+                            Text(model.tr("解锁电脑（未配置）", "Unlock (Not Set)"))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-                Button("返回桌面预览", action: returnToHub)
+                Button(model.tr("返回桌面预览", "Back to Preview"), action: returnToHub)
                     .buttonStyle(.bordered)
                     .tint(.primary)
             } else {
-                Button("返回桌面预览", action: returnToHub)
+                Button(model.tr("返回桌面预览", "Back to Preview"), action: returnToHub)
                     .buttonStyle(.bordered)
                     .tint(.primary)
             }
@@ -162,25 +170,25 @@ struct ConnectingOverlay: View {
 
     private var title: String {
         switch model.phase {
-        case .waitingConsent: return "等待电脑允许…"
+        case .waitingConsent: return model.tr("等待电脑允许…", "Waiting for approval…")
         case .connected:
             switch model.hintCode {
-            case AppModel.rdpHintCode: return "远程桌面 (RDP) 占用中"
+            case AppModel.rdpHintCode: return model.tr("远程桌面 (RDP) 占用中", "Remote Desktop (RDP) active")
             case AppModel.lockedHintCode: return model.tr("已锁屏或正在屏保", "Locked or screensaver")
-            case AppModel.uacHintCode: return "等待电脑端权限确认"
-            case 0, AppModel.elevatedHintCode: return "正在接收画面…"
-            default: return "画面暂时不可用"
+            case AppModel.uacHintCode: return model.tr("等待电脑端权限确认", "Waiting for UAC confirmation")
+            case 0, AppModel.elevatedHintCode: return model.tr("正在接收画面…", "Receiving video…")
+            default: return model.tr("画面暂时不可用", "Screen temporarily unavailable")
             }
-        case .paused: return "画面已暂停"
-        case .disconnected: return "连接已断开"
-        case .error: return "连接失败"
-        default: return model.sessionMessage.isEmpty ? "正在连接…" : model.sessionMessage
+        case .paused: return model.tr("画面已暂停", "Video paused")
+        case .disconnected: return model.tr("连接已断开", "Disconnected")
+        case .error: return model.tr("连接失败", "Connection failed")
+        default: return model.sessionMessage.isEmpty ? model.tr("正在连接…", "Connecting…") : model.sessionMessage
         }
     }
 
     private var detail: String {
         switch model.phase {
-        case .waitingConsent: return "请在电脑上点「允许」"
+        case .waitingConsent: return model.tr("请在电脑上点「允许」", "Click Allow on the computer")
         case .connecting: return model.hasBlockingHint ? model.hintMessage : ""
         case .idle: return ""
         default:

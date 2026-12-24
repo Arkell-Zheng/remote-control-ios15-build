@@ -188,44 +188,46 @@ struct SessionView: View {
         }
     }
 
-    private var amberPillBackground: some View {
-        Capsule()
-            .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
-            )
-    }
-
     @ViewBuilder
     private func hintBannerPill(interactive: Bool) -> some View {
         if isStreaming && model.hintCode == AppModel.lockedHintCode {
-            let showUnlock = interactive && model.remoteLocked && model.remoteCanUnlock && model.hasActiveUnlockCredential
+            let showUnlock = interactive && model.remoteLocked && model.remoteCanUnlock
             HStack {
                 Spacer(minLength: 0)
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
                     Text(model.tr("已锁屏或正在屏保", "Locked or screensaver"))
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     if showUnlock {
-                        Button(action: model.triggerManualUnlock) {
-                            Text(model.tr("解锁电脑", "Unlock Computer"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color(red: 0.10, green: 0.09, blue: 0.06))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Color(red: 1.0, green: 0.83, blue: 0.50), in: Capsule())
+                        if model.hasActiveUnlockCredential {
+                            Button(action: model.triggerManualUnlock) {
+                                Text(model.tr("解锁电脑", "Unlock Computer"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .tint(.orange)
+                            .buttonBorderShape(.capsule)
+                        } else {
+                            Button(action: model.triggerManualUnlock) {
+                                Text(model.tr("未配置凭据", "Not Set"))
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(.orange)
+                            .buttonBorderShape(.capsule)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
                 .padding(.leading, 12)
                 .padding(.trailing, showUnlock ? 6 : 12)
                 .padding(.vertical, showUnlock ? 5 : 7)
-                .background(amberPillBackground)
+                .floatingGlass(in: Capsule(), interactive: showUnlock)
                 .allowsHitTesting(showUnlock)
                 Spacer(minLength: 0)
             }
@@ -233,11 +235,11 @@ struct SessionView: View {
         } else if isStreaming && model.hintCode == AppModel.elevatedHintCode && !model.hintMessage.isEmpty {
             Text(model.hintMessage)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
+                .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(amberPillBackground)
+                .floatingGlass(in: Capsule())
                 .frame(maxWidth: .infinity)
                 .allowsHitTesting(false)
                 .transition(.opacity)

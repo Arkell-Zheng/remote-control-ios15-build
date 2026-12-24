@@ -431,26 +431,24 @@ struct HubDesktopTile: View {
             {
                 Group {
                     if model.hintCode == AppModel.lockedHintCode {
-                        Label(model.tr("已锁屏或正在屏保", "Locked or screensaver"), systemImage: "lock.fill")
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.orange)
+                            Text(model.tr("已锁屏或正在屏保", "Locked or screensaver"))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                        }
                     } else {
                         Text(model.hintMessage)
+                            .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
                     }
                 }
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(Color(red: 1.0, green: 0.83, blue: 0.50))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(Color(red: 0.10, green: 0.09, blue: 0.06).opacity(0.85))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.40).opacity(0.5), lineWidth: 0.75)
-                        )
-                )
+                .floatingGlass(in: Capsule())
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
                 .allowsHitTesting(false)

@@ -750,7 +750,6 @@ struct AutoUnlockSettingsSection: View {
                             text: $secret
                         )
                         .textContentType(.password)
-                        .keyboardType(isPin ? .numberPad : .default)
 
                         Toggle(model.tr("锁屏时自动解锁", "Unlock automatically when locked"), isOn: $autoUnlock)
                     }
