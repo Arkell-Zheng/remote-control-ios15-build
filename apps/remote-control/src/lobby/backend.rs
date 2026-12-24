@@ -1379,8 +1379,18 @@ impl Sh {
     }
 
     fn stop_local_handoff(&self) {
-        let old = std::mem::replace(&mut *self.mode.lock().unwrap(), Mode::Off);
-        if let Mode::Local(n, _) = old {
+        let local = {
+            let mut mode = self.mode.lock().unwrap();
+            if matches!(*mode, Mode::Local(..)) {
+                match std::mem::replace(&mut *mode, Mode::Off) {
+                    Mode::Local(n, _) => Some(n),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(n) = local {
             self.rt.block_on(n.stop_for_handoff());
         }
     }
@@ -2314,36 +2324,62 @@ impl Backend {
         if PREVIEW {
             return self.preview_only();
         }
-        *self.sh.busy.lock().unwrap() = Some(
-            if install {
-                crate::i18n::tr(
-                    "正在安装后台服务，请在系统授权弹窗中点击「是」",
-                    "Installing background service — click \"Yes\" in the UAC prompt",
-                )
-            } else {
-                crate::i18n::tr(
-                    "正在卸载后台服务，请在系统授权弹窗中点击「是」",
-                    "Uninstalling background service — click \"Yes\" in the UAC prompt",
-                )
+        {
+            let mut busy = self.sh.busy.lock().unwrap();
+            if busy.is_some() {
+                return;
             }
-            .into(),
-        );
+            *busy = Some(
+                if install {
+                    crate::i18n::tr(
+                        "正在安装后台服务，请在系统授权弹窗中点击「是」",
+                        "Installing background service — click \"Yes\" in the UAC prompt",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "正在卸载后台服务，请在系统授权弹窗中点击「是」",
+                        "Uninstalling background service — click \"Yes\" in the UAC prompt",
+                    )
+                }
+                .into(),
+            );
+        }
         self.sh.changed();
         let sh = self.sh.clone();
-        let _ = std::thread::Builder::new().name("service-setup".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("service-setup".into()).spawn(move || {
+            struct BusyGuard(Arc<Sh>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    *self.0.busy.lock().unwrap() = None;
+                    self.0.changed();
+                }
+            }
+            let _guard = BusyGuard(sh.clone());
             if install {
                 // The service goes online with this computer's device key: this
                 // process must be offline first.
                 sh.stop_local_handoff();
             }
             let update = install && install::service_running().is_some();
-            let r = run_elevated(install, &sh.key).and_then(|msg| {
+            let on_started = || {
+                *sh.busy.lock().unwrap() = Some(
+                    if install {
+                        crate::i18n::tr("正在安装后台服务…", "Installing background service…")
+                    } else {
+                        crate::i18n::tr("正在卸载后台服务…", "Uninstalling background service…")
+                    }
+                    .into(),
+                );
+                sh.changed();
+            };
+            let r = run_elevated(install, &sh.key, on_started).and_then(|msg| {
                 if let Some(receipt) = receipt {
                     crate::deploy::ensure_running().context("deploy.toml retained for retry")?;
                     receipt.finish()?;
                 }
                 Ok(msg)
             });
+            let ok = r.is_ok();
             match r {
                 Ok(_) if update => sh.note(
                     Tone::Ok,
@@ -2359,14 +2395,24 @@ impl Backend {
                     sh.note(Tone::Err, msg);
                 }
             }
-            if !install {
+            if !install && ok {
                 sh.stop_local();
                 *sh.mode.lock().unwrap() = Mode::Off;
             }
             sh.refresh_service_cache();
-            *sh.busy.lock().unwrap() = None;
-            sh.changed();
+            #[cfg(windows)]
+            super::host::bring_to_front();
         });
+        if let Err(e) = spawned {
+            *self.sh.busy.lock().unwrap() = None;
+            let msg = if crate::i18n::is_en() {
+                format!("{} failed: {e}", if install { "Install" } else { "Uninstall" })
+            } else {
+                format!("{}失败：{e}", if install { "安装" } else { "卸载" })
+            };
+            self.sh.note(Tone::Err, msg);
+            self.sh.changed();
+        }
     }
 
     pub fn service_installed(&self) -> bool {
@@ -3016,18 +3062,33 @@ fn run_elevated_vdisplay(install: bool, key: &Path) -> Result<()> {
 /// Runs install-service / uninstall-service elevated (one UAC prompt) and
 /// returns what to tell the user.
 #[cfg(windows)]
-fn run_elevated(install: bool, key: &Path) -> Result<String> {
+fn run_elevated(install: bool, key: &Path, on_started: impl FnOnce()) -> Result<String> {
     use windows::{
         Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::{
+                Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+                Threading::{GetExitCodeProcess, WaitForSingleObject},
+            },
             UI::{
-                Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
                 WindowsAndMessaging::SW_HIDE,
             },
         },
         core::{HSTRING, w},
     };
+    const ELEVATED_TIMEOUT_MS: u32 = 60_000;
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComStaGuard(unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+    });
     let report = key.with_file_name("service-setup.log");
     let _ = std::fs::remove_file(&report);
     let exe = install::live_exe()?;
@@ -3043,14 +3104,15 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
     let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        hwnd: super::host::lobby_hwnd().unwrap_or_default(),
         lpVerb: w!("runas"),
         lpFile: windows::core::PCWSTR(file.as_ptr()),
         lpParameters: windows::core::PCWSTR(params.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    let code = unsafe {
+    unsafe {
         ShellExecuteExW(&mut info).map_err(|e: windows::core::Error| {
             if e.code().0 as u32 == 0x8007_04C7 {
                 anyhow!("{}", crate::i18n::tr("已取消管理员授权", "Administrator prompt was cancelled"))
@@ -3058,11 +3120,35 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
                 anyhow!("{e}")
             }
         })?;
-        WaitForSingleObject(info.hProcess, INFINITE);
+    }
+    on_started();
+    let wait = unsafe { WaitForSingleObject(info.hProcess, ELEVATED_TIMEOUT_MS) };
+    let code = if wait == WAIT_OBJECT_0 {
         let mut code = 1u32;
-        let _ = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
+        unsafe {
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+            let _ = CloseHandle(info.hProcess);
+        }
         code
+    } else {
+        unsafe { let _ = CloseHandle(info.hProcess); }
+        let out = std::fs::read_to_string(&report).unwrap_or_default();
+        let verb = if install { "install-service" } else { "uninstall-service" };
+        log!("{verb} wait {:?}:\n{out}", wait);
+        if wait == WAIT_TIMEOUT {
+            let last = out.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim);
+            return Err(match last {
+                Some(line) => anyhow!(
+                    "{} ({line})",
+                    crate::i18n::tr("等待后台服务操作超时", "Timed out waiting for background service setup")
+                ),
+                None => anyhow!(
+                    "{}",
+                    crate::i18n::tr("等待后台服务操作超时", "Timed out waiting for background service setup")
+                ),
+            });
+        }
+        return Err(anyhow!("wait for {verb} failed ({wait:?})"));
     };
     let out = std::fs::read_to_string(&report).unwrap_or_default();
     log!("{} exit {code}:\n{out}", if install { "install-service" } else { "uninstall-service" });
@@ -3090,7 +3176,8 @@ fn run_elevated_vdisplay(_install: bool, _key: &Path) -> Result<()> {
 /// macOS: the background service is a launch agent of this user's; no
 /// administrator is needed (`service.rs`).
 #[cfg(not(windows))]
-fn run_elevated(install: bool, key: &Path) -> Result<String> {
+fn run_elevated(install: bool, key: &Path, on_started: impl FnOnce()) -> Result<String> {
+    on_started();
     let exe = install::live_exe()?;
     let out = std::process::Command::new(exe)
         .arg(if install { "install-service" } else { "uninstall-service" })

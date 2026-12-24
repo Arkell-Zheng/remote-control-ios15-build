@@ -9,10 +9,10 @@
 //! those copies.
 
 use std::{
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -72,17 +72,59 @@ fn require_admin() -> Result<()> {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(program).args(args).output().with_context(|| format!("run {program}"))?;
-    if !out.status.success() {
+const CMD_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run {program}"))?;
+    let stdout = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().with_context(|| format!("wait {program}"))? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let Some(status) = status else {
+        bail!("{program} {} timed out after {}s", args.join(" "), timeout.as_secs());
+    };
+    let out = stdout.and_then(|t| t.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
         bail!(
             "{program} {} failed: {} {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stdout).trim(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out).trim(),
+            String::from_utf8_lossy(&err).trim()
         );
     }
     Ok(())
+}
+
+fn run(program: &str, args: &[&str]) -> Result<()> {
+    run_with_timeout(program, args, CMD_TIMEOUT)
 }
 
 /// Stops the service if it exists; returns whether it exists.
@@ -365,7 +407,7 @@ fn leftover_helpers(exes: &[PathBuf], keep: Option<u32>) -> Vec<u32> {
 fn kill_leftover_helpers(exes: &[PathBuf], keep: Option<u32>) {
     for pid in leftover_helpers(exes, keep) {
         unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
                 if TerminateProcess(h, 1).is_ok() {
                     let _ = WaitForSingleObject(h, 5000);
                     println!("  ended leftover process {pid}");
@@ -411,9 +453,13 @@ fn restore_sas_policy() -> Result<()> {
 }
 
 fn remove_firewall_rule() {
-    let _ = Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FIREWALL_RULE}")])
-        .output();
+    if let Err(e) = run_with_timeout(
+        "netsh",
+        &["advfirewall", "firewall", "delete", "rule", &format!("name={FIREWALL_RULE}")],
+        CMD_TIMEOUT,
+    ) {
+        println!("  firewall: delete old rule skipped ({e:#})");
+    }
 }
 
 /// Without a rule the firewall drops direct connections to the service: it
@@ -831,7 +877,9 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
     let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let exes = helper_exes();
+    let t = Instant::now();
     let exists = stop_service(&mgr)?;
+    println!("  step stop_service: {}ms", t.elapsed().as_millis());
     kill_leftover_helpers(&exes, lobby);
     move_old_copies_back(&user_key)?;
     let id = net::load_key(&user_key)?.public();
@@ -844,7 +892,9 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
     }
     set_sas_policy()?;
     let exe = live_exe()?;
+    let t = Instant::now();
     add_firewall_rule(&exe)?;
+    println!("  step add_firewall_rule: {}ms", t.elapsed().as_millis());
 
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
@@ -871,15 +921,23 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
         println!("  created service {SERVICE_NAME} (LocalSystem, starts with Windows), running {}", exe.display());
         s
     };
+    let t = Instant::now();
     run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL])?;
+    println!("  step sdset: {}ms", t.elapsed().as_millis());
+    let t = Instant::now();
     svc.start::<&str>(&[]).context("start the service")?;
-    for _ in 0..25 {
-        if svc.query_status()?.current_state == ServiceState::Running {
+    let mut state = svc.query_status()?.current_state;
+    for _ in 0..50 {
+        if state == ServiceState::Running {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
+        state = svc.query_status()?.current_state;
     }
-    println!("  service state: {:?}", svc.query_status()?.current_state);
+    println!("  service state: {state:?} ({}ms)", t.elapsed().as_millis());
+    if state != ServiceState::Running {
+        bail!("service {SERVICE_NAME} did not reach Running state (state: {state:?})");
+    }
     println!("  the service uses this computer's device key, device list and settings ({})", user_key.display());
     println!("device id {id}");
     println!("logs: {}", user_key.parent().unwrap_or(&user_key).display());
@@ -1102,5 +1160,17 @@ mod tests {
         assert!(!should_self_heal_service_exe(&update_backup_n, &missing_old));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_with_timeout_handles_success_and_timeout() {
+        super::run_with_timeout("cmd.exe", &["/C", "exit", "0"], std::time::Duration::from_secs(5)).unwrap();
+        let err = super::run_with_timeout(
+            "ping",
+            &["-n", "10", "127.0.0.1"],
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "unexpected err: {err:#}");
     }
 }

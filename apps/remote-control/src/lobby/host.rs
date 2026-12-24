@@ -1,16 +1,9 @@
-//! Lobby window host: `winit` + `egui-winit` + a minimal D3D11 egui renderer.
+//! Lobby window host: `winit` + `egui-winit` + D3D11 + DirectComposition egui renderer.
 //!
-//! Why not `eframe` / `wgpu` (DX12 flip model)?
-//! Flip-model swap chains (`DXGI_SWAP_EFFECT_FLIP_*`) present asynchronously
-//! relative to DWM window frame geometry changes, so rapidly dragging the top
-//! edge exposes white/black gaps behind the window, and `wgpu-hal` hardcodes
-//! `DXGI_SCALING_STRETCH` on HWND swap chains, stretching the stale backbuffer
-//! horizontally while dragging left/right.
-//!
-//! A classic D3D11 swap chain with `DXGI_SWAP_EFFECT_SEQUENTIAL` copies to the
-//! window's DWM redirection surface, which DWM synchronizes atomically with
-//! window border updates when resized and presented synchronously inside
-//! `WM_SIZE` (`WindowEvent::Resized`).
+//! Uses a single `CreateSwapChainForComposition` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`,
+//! `DXGI_ALPHA_MODE_PREMULTIPLIED`) bound to the HWND via `IDCompositionDevice`.
+//! This gives native Win11 Acrylic/Mica transparency, synchronized DWM composition,
+//! and eliminates BitBlt/Flip swap-chain mode switching.
 
 use std::{
     collections::HashMap,
@@ -55,16 +48,17 @@ use windows::{
                 ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
                 ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
+            DirectComposition::{
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+            },
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN,
-                    DXGI_SAMPLE_DESC,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
             },
             Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, InvalidateRect, ScreenToClient},
         },
@@ -72,14 +66,14 @@ use windows::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{
-                CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+                BringWindowToTop, CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
                 GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
                 HTCAPTION, HTCLIENT,
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
-                SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
+                SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SW_RESTORE, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem,
-                SetWindowLongPtrW, SetWindowLongW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
+                SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
                 WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
                 WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
@@ -226,6 +220,31 @@ pub fn caption_hot() -> Option<CaptionBtn> {
 pub fn maximized() -> bool {
     let h = LOBBY_HWND.load(Ordering::Relaxed);
     h != 0 && unsafe { IsZoomed(HWND(h as *mut _)) }.as_bool()
+}
+
+pub(super) fn lobby_hwnd() -> Option<HWND> {
+    let h = LOBBY_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let hwnd = HWND(h as *mut _);
+    unsafe { IsWindowVisible(hwnd).as_bool() }.then_some(hwnd)
+}
+
+fn focus_window(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub(super) fn bring_to_front() {
+    if let Some(hwnd) = lobby_hwnd() {
+        focus_window(hwnd);
+    }
 }
 
 /// Re-applies the DWM dark/light frame & border to the lobby window and schedules a repaint.
@@ -750,12 +769,6 @@ struct GpuTexture {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SwapMode {
-    Sequential,
-    FlipDiscard,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentOutcome {
     Ok,
     Occluded,
@@ -763,11 +776,18 @@ enum PresentOutcome {
     Skipped,
 }
 
+struct CompTarget {
+    _device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
 struct GpuCore {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: Option<IDXGISwapChain1>,
     rtv: Option<ID3D11RenderTargetView>,
+    dcomp: Option<CompTarget>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     bg_vs: ID3D11VertexShader,
@@ -782,21 +802,12 @@ struct GpuCore {
     ib: Option<(ID3D11Buffer, usize)>,
     samplers: HashMap<(u8, u8, u8), ID3D11SamplerState>,
     max_texture_side: usize,
-    // A replacement device must get its own first attempt at the flip fallback.
     present_occluded: bool,
-    occluded_streak: u32,
-    flip_fallback_failed: bool,
-    /// Set only when `FlipDiscard` was entered via the `DXGI_STATUS_OCCLUDED`
-    /// fallback; holds the earliest time to retry switching back to `Sequential`.
-    sequential_recovery_at: Option<Instant>,
-    sequential_recovery_attempts: u32,
-    sequential_healthy_since: Option<Instant>,
 }
 
 struct Renderer {
     hwnd: HWND,
     size: (u32, u32),
-    swap_mode: SwapMode,
     gpu: GpuCore,
     textures: HashMap<TextureId, GpuTexture>,
     scratch_verts: Vec<epaint::Vertex>,
@@ -848,16 +859,11 @@ fn create_rtv(device: &ID3D11Device, swap: &IDXGISwapChain1) -> Result<ID3D11Ren
     }
 }
 
-fn create_swap_chain(
+fn create_composition_swap_chain(
     device: &ID3D11Device,
     hwnd: HWND,
     size: (u32, u32),
-    mode: SwapMode,
-) -> Result<IDXGISwapChain1> {
-    let (swap_effect, alpha_mode) = match mode {
-        SwapMode::Sequential => (DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_ALPHA_MODE_UNSPECIFIED),
-        SwapMode::FlipDiscard => (DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE),
-    };
+) -> Result<(IDXGISwapChain1, CompTarget)> {
     unsafe {
         let dxgi_dev: IDXGIDevice = device.cast().context("IDXGIDevice")?;
         let adapter = dxgi_dev.GetAdapter().context("GetAdapter")?;
@@ -870,24 +876,29 @@ fn create_swap_chain(
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: swap_effect,
-            AlphaMode: alpha_mode,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
             ..Default::default()
         };
         let swap = factory
-            .CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
-            .with_context(|| format!("CreateSwapChainForHwnd({mode:?})"))?;
-        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        Ok(swap)
+            .CreateSwapChainForComposition(device, &desc, None)
+            .context("CreateSwapChainForComposition")?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).context("DCompositionCreateDevice")?;
+        let target = dcomp.CreateTargetForHwnd(hwnd, true).context("CreateTargetForHwnd")?;
+        let visual = dcomp.CreateVisual().context("CreateVisual")?;
+        visual.SetContent(&swap).context("SetContent")?;
+        target.SetRoot(&visual).context("SetRoot")?;
+        dcomp.Commit().context("DComposition Commit")?;
+        Ok((swap, CompTarget { _device: dcomp, _target: target, _visual: visual }))
     }
 }
 
-fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCore> {
+fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
     let (device, ctx, level) = create_device()?;
     let max_texture_side = if level.0 >= D3D_FEATURE_LEVEL_11_0.0 { 16384 } else { 8192 };
 
-    let swap = create_swap_chain(&device, hwnd, size, mode)?;
+    let (swap, dcomp) = create_composition_swap_chain(&device, hwnd, size)?;
 
     let rtv = create_rtv(&device, &swap)?;
 
@@ -1013,6 +1024,7 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
         ctx,
         swap: Some(swap),
         rtv: Some(rtv),
+        dcomp: Some(dcomp),
         vs,
         ps,
         bg_vs,
@@ -1028,11 +1040,6 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
         samplers: HashMap::new(),
         max_texture_side,
         present_occluded: false,
-        occluded_streak: 0,
-        flip_fallback_failed: false,
-        sequential_recovery_at: None,
-        sequential_recovery_attempts: 0,
-        sequential_healthy_since: None,
     })
 }
 
@@ -1122,13 +1129,11 @@ fn is_device_lost(err: windows::core::HRESULT) -> bool {
 impl Renderer {
     fn new(hwnd: HWND, size: (u32, u32)) -> Result<Self> {
         let size = (size.0.max(1), size.1.max(1));
-        let swap_mode = SwapMode::Sequential;
-        let gpu = create_gpu_core(hwnd, size, swap_mode)?;
-        theme::set_lobby_swap_alpha(swap_mode == SwapMode::Sequential);
+        let gpu = create_gpu_core(hwnd, size)?;
+        theme::set_lobby_swap_alpha(true);
         Ok(Self {
             hwnd,
             size,
-            swap_mode,
             gpu,
             textures: HashMap::new(),
             scratch_verts: Vec::new(),
@@ -1140,46 +1145,8 @@ impl Renderer {
         })
     }
 
-    fn swap_mode(&self) -> SwapMode {
-        self.swap_mode
-    }
-
     fn swap(&self) -> Result<&IDXGISwapChain1> {
         self.gpu.swap.as_ref().context("swap chain unavailable")
-    }
-
-    fn release_swap_target(&mut self) {
-        self.has_cached_frame = false;
-        unsafe {
-            self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
-        }
-        self.gpu.rtv = None;
-        self.gpu.swap = None;
-        unsafe {
-            self.gpu.ctx.Flush();
-        }
-    }
-
-    fn install_swap_target(&mut self, mode: SwapMode) -> Result<()> {
-        let swap = create_swap_chain(&self.gpu.device, self.hwnd, self.size, mode)?;
-        let rtv = create_rtv(&self.gpu.device, &swap)?;
-        self.gpu.swap = Some(swap);
-        self.gpu.rtv = Some(rtv);
-        self.swap_mode = mode;
-        theme::set_lobby_swap_alpha(mode == SwapMode::Sequential);
-        Ok(())
-    }
-
-    fn switch_swap_mode(&mut self, mode: SwapMode) -> Result<()> {
-        self.release_swap_target();
-        if let Err(e) = self.install_swap_target(mode) {
-            // Creating the HWND chain may have succeeded before its RTV failed.
-            unsafe { self.gpu.ctx.Flush(); }
-            self.install_swap_target(self.swap_mode)
-                .with_context(|| format!("switch to {mode:?} failed ({e:#}); restoring previous chain"))?;
-            return Err(e);
-        }
-        Ok(())
     }
 
     fn max_texture_side(&self) -> usize {
@@ -1191,13 +1158,18 @@ impl Renderer {
     }
 
     fn recreate_after_device_lost(&mut self) -> Result<()> {
-        let had_sequential_recovery = self.gpu.sequential_recovery_at.is_some();
-        self.release_swap_target();
-        let mut new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
-        if had_sequential_recovery && self.swap_mode == SwapMode::FlipDiscard {
-            new_gpu.sequential_recovery_at = Some(Instant::now() + SEQUENTIAL_RECOVERY_BASE_DELAY);
+        self.has_cached_frame = false;
+        unsafe {
+            self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
-        self.gpu = new_gpu;
+        self.gpu.rtv = None;
+        self.gpu.swap = None;
+        // Release the old DirectComposition target before creating a new one for the same HWND.
+        self.gpu.dcomp = None;
+        unsafe {
+            self.gpu.ctx.Flush();
+        }
+        self.gpu = create_gpu_core(self.hwnd, self.size)?;
         self.textures.clear();
         self.textures_lost = true;
         Ok(())
@@ -1220,10 +1192,7 @@ impl Renderer {
         }
         if self.gpu.swap.is_none() {
             self.size = (width, height);
-            if !self.recover()? {
-                self.install_swap_target(self.swap_mode)?;
-            }
-            return Ok(());
+            return self.recreate_after_device_lost();
         }
         if (width, height) == self.size {
             return Ok(());
@@ -1563,11 +1532,6 @@ impl Renderer {
 
 const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
 const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
-const OCCLUDED_FALLBACK_THRESHOLD: u32 = 3;
-const OCCLUDED_RETRY_DELAY: Duration = Duration::from_millis(50);
-const SEQUENTIAL_RECOVERY_BASE_DELAY: Duration = Duration::from_millis(500);
-const SEQUENTIAL_RECOVERY_MAX_ATTEMPTS: u32 = 3;
-const SEQUENTIAL_STABLE_RESET: Duration = Duration::from_secs(10);
 
 fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
     now.checked_add(delay)
@@ -1607,7 +1571,6 @@ struct ActiveHost<A: LobbyApp> {
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
     window_focused: bool,
-    was_minimized: bool,
     bg_time: f32,
     bg_last_step: Option<Instant>,
     next_bg_tick: Option<Instant>,
@@ -1652,91 +1615,15 @@ impl<A: LobbyApp> ActiveHost<A> {
                 self.schedule_repaint(Instant::now());
             }
             PresentOutcome::Ok => {
-                let mode = self.renderer.swap_mode();
-                let drawable = self.is_window_drawable();
-                let now = Instant::now();
-                let gpu = &mut self.renderer.gpu;
-                gpu.occluded_streak = 0;
-                if gpu.present_occluded {
-                    gpu.present_occluded = false;
-                    gpu.flip_fallback_failed = false;
-                    crate::log!("lobby: Present recovered (S_OK, mode={mode:?})");
-                }
-                if mode == SwapMode::Sequential {
-                    if gpu.sequential_recovery_attempts > 0 {
-                        let since = *gpu.sequential_healthy_since.get_or_insert(now);
-                        if now.saturating_duration_since(since) >= SEQUENTIAL_STABLE_RESET {
-                            gpu.sequential_recovery_attempts = 0;
-                            gpu.sequential_healthy_since = None;
-                        }
-                    }
-                } else if let Some(retry_at) = gpu.sequential_recovery_at
-                    && drawable
-                {
-                    if now >= retry_at {
-                        gpu.sequential_recovery_at = None;
-                        gpu.sequential_recovery_attempts = gpu.sequential_recovery_attempts.saturating_add(1);
-                        let attempt = gpu.sequential_recovery_attempts;
-                        match self.renderer.switch_swap_mode(SwapMode::Sequential) {
-                            Ok(()) => {
-                                crate::log!(
-                                    "lobby: recovered swap chain to Sequential (attempt {attempt}/{SEQUENTIAL_RECOVERY_MAX_ATTEMPTS})"
-                                );
-                                self.schedule_repaint(Instant::now());
-                            }
-                            Err(e) => {
-                                crate::log!("lobby: failed to recover swap chain to Sequential: {e:#}");
-                            }
-                        }
-                    } else {
-                        self.schedule_repaint(retry_at);
-                    }
+                if self.renderer.gpu.present_occluded {
+                    self.renderer.gpu.present_occluded = false;
+                    crate::log!("lobby: Present recovered (S_OK)");
                 }
             }
             PresentOutcome::Occluded => {
-                let drawable = self.is_window_drawable();
-                let mode = self.renderer.swap_mode();
-                let gpu = &mut self.renderer.gpu;
-                gpu.sequential_healthy_since = None;
-                if !gpu.present_occluded {
-                    gpu.present_occluded = true;
-                    crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED (visible={drawable}, mode={mode:?})");
-                }
-                if drawable && mode == SwapMode::Sequential && !gpu.flip_fallback_failed {
-                    gpu.occluded_streak = gpu.occluded_streak.saturating_add(1);
-                    if gpu.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
-                        gpu.occluded_streak = 0;
-                        match self.renderer.switch_swap_mode(SwapMode::FlipDiscard) {
-                            Ok(()) => {
-                                let gpu = &mut self.renderer.gpu;
-                                if gpu.sequential_recovery_attempts < SEQUENTIAL_RECOVERY_MAX_ATTEMPTS {
-                                    let delay = SEQUENTIAL_RECOVERY_BASE_DELAY
-                                        .saturating_mul(1u32 << gpu.sequential_recovery_attempts);
-                                    gpu.sequential_recovery_at = Some(Instant::now() + delay);
-                                    crate::log!(
-                                        "lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED (retry Sequential in {}ms)",
-                                        delay.as_millis()
-                                    );
-                                } else {
-                                    gpu.sequential_recovery_at = None;
-                                    crate::log!(
-                                        "lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED (Sequential recovery exhausted after {} attempts)",
-                                        gpu.sequential_recovery_attempts
-                                    );
-                                }
-                                self.schedule_repaint(Instant::now());
-                            }
-                            Err(e) => {
-                                self.renderer.gpu.flip_fallback_failed = true;
-                                crate::log!("lobby: failed to switch swap chain to FlipDiscard: {e:#}");
-                                self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
-                            }
-                        }
-                    } else {
-                        self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
-                    }
-                } else {
-                    gpu.occluded_streak = 0;
+                if !self.renderer.gpu.present_occluded {
+                    self.renderer.gpu.present_occluded = true;
+                    crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED");
                 }
             }
         }
@@ -1744,26 +1631,6 @@ impl<A: LobbyApp> ActiveHost<A> {
 
     fn is_window_drawable(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
-    }
-
-    fn try_restore_sequential(&mut self) {
-        if !self.is_window_drawable() {
-            return;
-        }
-        self.renderer.gpu.occluded_streak = 0;
-        self.renderer.gpu.flip_fallback_failed = false;
-        if self.renderer.swap_mode() == SwapMode::FlipDiscard {
-            match self.renderer.switch_swap_mode(SwapMode::Sequential) {
-                Ok(()) => {
-                    self.renderer.gpu.present_occluded = false;
-                    crate::log!("lobby: restored swap chain to Sequential");
-                    self.schedule_repaint(Instant::now());
-                }
-                Err(e) => {
-                    crate::log!("lobby: failed to restore swap chain to Sequential: {e:#}");
-                }
-            }
-        }
     }
 
     fn bg_active(&self, bg: &BgAmbient) -> bool {
@@ -1985,7 +1852,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             next_repaint: None,
             skip_next_redraw: false,
             window_focused: unsafe { GetForegroundWindow() == hwnd },
-            was_minimized: false,
             bg_time: 0.0,
             bg_last_step: None,
             next_bg_tick: None,
@@ -1996,9 +1862,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         host.paint(event_loop, false);
         if !self.cfg.hidden || super::tray::want_visible() {
             host.window.set_visible(true);
-            unsafe {
-                let _ = SetForegroundWindow(host.hwnd);
-            }
+            focus_window(host.hwnd);
             host.window_focused = host.window.has_focus();
             host.window.request_redraw();
         }
@@ -2030,11 +1894,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             UserEvent::Show => {
                 if let Some(host) = self.host.as_mut() {
                     host.window.set_visible(true);
-                    unsafe {
-                        let _ = SetForegroundWindow(host.hwnd);
-                    }
-                    host.was_minimized = false;
-                    host.try_restore_sequential();
+                    focus_window(host.hwnd);
                     host.window.request_redraw();
                 } else {
                     match self.create_host(event_loop) {
@@ -2060,22 +1920,15 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             WindowEvent::Resized(size) => {
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 if size.width > 0 && size.height > 0 {
-                    if std::mem::take(&mut host.was_minimized) {
-                        host.try_restore_sequential();
-                    }
                     host.paint(event_loop, true);
                     // Avoid an immediately redundant WM_PAINT for the same
                     // frame unless egui already scheduled an immediate repaint.
                     host.skip_next_redraw = host.next_repaint.is_none_or(|t| t > Instant::now());
-                } else {
-                    host.was_minimized = true;
                 }
             }
             WindowEvent::Focused(focused) => {
                 host.window_focused = focused;
-                if focused {
-                    host.try_restore_sequential();
-                } else {
+                if !focused {
                     host.app.on_focus_lost();
                 }
                 host.bg_last_step = None;
@@ -2085,8 +1938,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                 host.schedule_repaint(Instant::now());
             }
             WindowEvent::Occluded(occluded) => {
-                if !occluded {
-                    host.try_restore_sequential();
+                if !occluded && host.renderer.gpu.present_occluded {
+                    host.schedule_repaint(Instant::now());
                 }
                 let _ = host.egui_state.on_window_event(&host.window, &event);
             }

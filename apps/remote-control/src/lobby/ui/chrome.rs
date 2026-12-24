@@ -899,9 +899,9 @@ impl App {
         let _ = show;
 
         let retired = self.b.retired();
-        let other = !retired && self.b.service_other() && !self.update_later;
-        let suggest = !retired && !other && snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
+        let other = !retired && idle && self.b.service_other() && !self.update_later;
+        let suggest = !retired && idle && !other && snap.suggest.is_some() && snap.hosting.is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
                 ui,
